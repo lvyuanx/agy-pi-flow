@@ -48,6 +48,7 @@ ALLOWED_DOWNLOAD_HOSTS = frozenset(
 
 MANAGED_PLUGIN_FILES = (
     "plugin.json",
+    "assets/logo.svg",
     "mcp_config.json",
     "server.py",
     "updater.py",

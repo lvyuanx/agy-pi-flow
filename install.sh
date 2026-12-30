@@ -46,6 +46,7 @@ fi
 # Explicit file allowlist excludes Git metadata, task data, node_modules, and local secrets.
 files=(
   plugin.json
+  assets/logo.svg
   mcp_config.json
   server.py
   updater.py

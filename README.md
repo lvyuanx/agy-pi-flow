@@ -1,6 +1,37 @@
-# Agy Pi Flow
+<p align="center">
+  <img src="assets/logo.svg" alt="Agy Pi Flow Logo" width="84" height="84" />
+</p>
 
-**Antigravity × Pi CLI 编排工作流与实时任务看板** —— 一站式 Antigravity 插件，内置 **`/pi-exec` 闭环工作流**（Antigravity 决策监督 + Pi CLI 全权执行）与 **Pi Web 风格原生侧边栏任务看板（MCP App）**。克隆安装一次，开箱即用。
+<h1 align="center">Agy Pi Flow</h1>
+
+<p align="center">
+  <strong>Antigravity × Pi CLI 编排工作流与实时任务看板</strong><br/>
+  一站式 Antigravity 插件，内置 <code>/pi-exec</code> 闭环工作流与原生侧边栏实时任务看板（MCP App），克隆安装一次，开箱即用。
+</p>
+
+---
+
+## 效果预览
+
+<table>
+  <tr>
+    <td align="center" width="50%">
+      <img src="assets/screenshots/board-live-dark.png" alt="深色 Slate 实时执行视图" width="100%" /><br/>
+      <sub><strong>深色 Slate · 实时流式执行</strong>：柔和工作台卡片、运行态流光顶边、工具步骤实时追踪、双微环遥测与实时 <code>tok/s</code></sub>
+    </td>
+    <td align="center" width="50%">
+      <img src="assets/screenshots/board-diff-light.png" alt="浅色 Light 展开工具 Diff 与右下角更新弹窗" width="100%" /><br/>
+      <sub><strong>浅色 Light · 展开 Diff 与右下角更新弹窗</strong>：语义工具图标、内联代码 Diff 与自动发现新版本悬浮卡片</sub>
+    </td>
+  </tr>
+</table>
+
+<p align="center">
+  <img src="assets/screenshots/board-files-dark.png" alt="改动文件与工具统计视图" width="520" /><br/>
+  <sub><strong>改动视图</strong>：Git 改动文件 <code>+N/-M</code> 统计（点击直接在侧边栏打开源码）、直接编辑文件与工具调用计数</sub>
+</p>
+
+---
 
 ## 核心能力
 
@@ -14,11 +45,10 @@
   - 按任务 `slug` 隔离持久会话（`.ai/sessions/<slug>.json`），自动创建 `.ai/.gitignore` 杜绝污染 `git status`，自动检测 `HEAD` 提交变更与精确 `diff_stat`。
 
 ### 2. 原生侧边栏任务看板（MCP App）
-- **Pi Web 风格对话式看板**：右侧任务简报气泡（支持展开全文）、可折叠过程摘要（`> N 条消息 · M 次工具调用 · 耗时 · 费用`）、工具调用参数/输出卡片、瞬断重试提示、带不可选行号与一键复制的折叠代码块、底部 `↑ / ↓ / R / $` 用量脚注与悬浮回底按钮。
-- **零 LLM Token 实时轮询**：后端为纯 Python 标准库 stdio MCP Server，前端轮询工具全部声明 `visibility: ["app"]`（模型不可见），**看板刷新本身不消耗任何 LLM Token**。
-- **派发即自动弹出**：`/pi-exec` 派发任务后自动调用 `open_pi_board` 打开或刷新侧边栏任务看板；回复下方附带改动文件胶囊，点击直接通过 `toggle-aux-pane` 在侧边栏打开源码。
-- **跨仓库多任务管理**：支持自动跟随最近任务，或随时切换当前仓库历史 `slug`、查看改动文件列表、一键清理超过 7 天的 `.jsonl` 原始日志。
-- **GitHub Release 自动检测与一键更新**：侧边栏启动时静默检查最新 GitHub Release（30 分钟缓存 + API 限流自动回退 `releases.atom`），发现新版本顶部弹出提示栏，支持点击**一键更新**（严格域名白名单 + SHA256 校验 + 防 Zip Slip + 失败自动回滚，零 LLM Token 消耗）；底部版本号按钮也支持随时手动检查更新。
+- **柔和工作台卡片式对话流**：右对齐琉璃渐变简报气泡（支持展开全文与复制）、微抬升 Pi 回复卡片（运行态带青紫流光顶边）、内嵌带语义图标（思考 / 读 / 改 / 终端）与内联 `+N -M` Diff 统计的执行抽屉、带不可选行号与一键复制的折叠代码块，以及深色 Slate / 浅色 Light 双主题自适应。
+- **高密度遥测底栏与零 LLM Token 实时轮询**：底栏内置 13px 上下文占比 & 缓存命中率双微环、顶部上下文进度流光条、实时 `tok/s` 输出速率与语义着色 Token 统计；后端为纯 Python 标准库 stdio MCP Server，轮询工具全部声明 `visibility: ["app"]`，**看板刷新本身不消耗任何 LLM Token**。
+- **派发即自动弹出与多会话并发隔离**：`/pi-exec` 派发任务后自动调用 `open_pi_board` 精准绑定当前 `repo` / `slug` / `conversation_id`；支持同仓库与跨仓库多会话并发运行不串台，顶栏任务选择器可直接跨仓库切换正在运行或近期任务；回复下方附带改动文件胶囊，点击直接通过 `toggle-aux-pane` 在侧边栏打开源码。
+- **GitHub Release 自动检测与右下角悬浮一键更新**：启动时静默检查最新 GitHub Release 并每 30 分钟后台自动复查（30 分钟缓存 + API 限流自动回退 `releases.atom`），发现新版本在看板右下角弹出悬浮提示卡片，支持点击**一键更新**（严格域名白名单 + SHA256 校验 + 防 Zip Slip + 失败自动回滚，零 LLM Token 消耗）；底部版本号按钮也支持随时手动检查更新。
 
 ---
 
@@ -93,7 +123,10 @@ pi-exec clean --dry-run   # 预览可清理的旧 .jsonl 日志
 ## 项目结构与开发
 
 ```text
-plugin.json                                 Antigravity 插件清单（同时声明技能与 MCP）
+plugin.json                                 Antigravity 插件清单（同时声明技能、Logo 与 MCP）
+assets/
+├── logo.svg                                插件矢量图标（霓虹流光 π）
+└── screenshots/                            README 效果预览截图
 mcp_config.json                             stdio 启动 ${PLUGIN_ROOT}/server.py
 server.py                                   MCP App 服务端（结构化 JSONL 解析 + 缓存）
 updater.py                                  GitHub Release 版本检测与 SHA256 原子一键更新器
