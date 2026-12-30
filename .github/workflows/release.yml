@@ -48,6 +48,7 @@ jobs:
       - name: Build release archive and SHA256
         id: build
         run: |
+          mkdir -p dist
           python3 scripts/build_release.py dist > dist/summary.json
           cat dist/summary.json
           VERSION=$(python3 -c 'import json; print(json.load(open("dist/summary.json"))["version"])')
