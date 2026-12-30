@@ -2,19 +2,37 @@
 set -euo pipefail
 
 rebuild=false
-case "${1:-}" in
-  --rebuild) rebuild=true ;;
-  --help|-h) printf 'Usage: ./install.sh [--rebuild]\nOptional: PI_EXEC_MONITOR_INSTALL_DIR overrides the installation directory.\n'; exit 0 ;;
-  '') ;;
-  *) printf 'Unknown argument: %s\n' "$1" >&2; exit 2 ;;
-esac
-if [ "$#" -gt 1 ]; then
-  printf 'Usage: ./install.sh [--rebuild]\n' >&2
-  exit 2
-fi
+install_bin=true
+
+for arg in "$@"; do
+  case "$arg" in
+    --rebuild) rebuild=true ;;
+    --no-bin) install_bin=false ;;
+    --help|-h)
+      cat <<'EOF'
+Usage: ./install.sh [--rebuild] [--no-bin]
+
+Options:
+  --rebuild   Force rebuilding ui/dist/monitor.html via npm ci && npm run build
+  --no-bin    Skip symlinking the `pi-exec` CLI shortcut into ~/.local/bin
+
+Environment variables:
+  PI_EXEC_MONITOR_INSTALL_DIR  Override plugin install directory (default: ~/.gemini/config/plugins/pi-exec-monitor)
+  PI_EXEC_BIN_DIR              Override CLI symlink directory (default: ~/.local/bin)
+EOF
+      exit 0
+      ;;
+    *)
+      printf 'Unknown argument: %s\n' "$arg" >&2
+      exit 2
+      ;;
+  esac
+done
 
 source_dir="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)"
 target_dir="${PI_EXEC_MONITOR_INSTALL_DIR:-$HOME/.gemini/config/plugins/pi-exec-monitor}"
+bin_dir="${PI_EXEC_BIN_DIR:-$HOME/.local/bin}"
+
 command -v python3 >/dev/null || { printf 'Python 3.10+ is required.\n' >&2; exit 1; }
 python3 -c 'import sys; sys.exit(0 if sys.version_info >= (3, 10) else "Python 3.10+ is required.")'
 
@@ -25,13 +43,29 @@ if [ "$rebuild" = true ] || [ ! -f "$source_dir/ui/dist/monitor.html" ]; then
   (cd "$source_dir/ui" && npm ci && npm run build)
 fi
 
-# Explicit file list excludes Git metadata, task data, dependencies and local secrets.
-files=(plugin.json mcp_config.json server.py README.md LICENSE install.sh
-       ui/package.json ui/package-lock.json ui/build.mjs
-       ui/src/main.ts ui/src/template.html ui/dist/monitor.html)
+# Explicit file allowlist excludes Git metadata, task data, node_modules, and local secrets.
+files=(
+  plugin.json
+  mcp_config.json
+  server.py
+  README.md
+  LICENSE
+  install.sh
+  skills/pi-exec/SKILL.md
+  skills/pi-exec/scripts/pi_exec.py
+  skills/pi-exec/references/brief-template.md
+  ui/package.json
+  ui/package-lock.json
+  ui/build.mjs
+  ui/src/main.ts
+  ui/src/template.html
+  ui/dist/monitor.html
+)
+
 for file in "${files[@]}"; do
   [ -f "$source_dir/$file" ] || { printf 'Missing required file: %s\n' "$file" >&2; exit 1; }
 done
+
 mkdir -p "$target_dir"
 target_dir="$(cd "$target_dir" && pwd -P)"
 if [ "$source_dir" != "$target_dir" ]; then
@@ -40,5 +74,17 @@ if [ "$source_dir" != "$target_dir" ]; then
     cp "$source_dir/$file" "$target_dir/$file"
   done
 fi
-chmod +x "$target_dir/install.sh"
-printf 'Installed Pi Exec Monitor to %s\nReload Antigravity plugins, then invoke open_pi_monitor.\n' "$target_dir"
+
+chmod +x "$target_dir/install.sh" "$target_dir/server.py" "$target_dir/skills/pi-exec/scripts/pi_exec.py"
+
+if [ "$install_bin" = true ]; then
+  mkdir -p "$bin_dir"
+  ln -sf "$target_dir/skills/pi-exec/scripts/pi_exec.py" "$bin_dir/pi-exec"
+  printf 'Linked CLI shortcut: %s/pi-exec\n' "$bin_dir"
+fi
+
+printf 'Installed Pi Exec & Monitor plugin to %s\n' "$target_dir"
+printf 'Includes:\n'
+printf '  - /pi-exec workflow skill (%s/skills/pi-exec/SKILL.md)\n' "$target_dir"
+printf '  - Pi Exec Monitor side-pane MCP App (%s/server.py)\n' "$target_dir"
+printf 'Reload Antigravity plugins (or restart Antigravity once) to use /pi-exec and Pi Exec Monitor.\n'
