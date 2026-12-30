@@ -1044,34 +1044,117 @@
     }
     .unread-badge.visible { display: inline-flex; }
 
-    /* GitHub Release update banner */
+    /* Powertools-style floating bottom-right GitHub Release update card */
+    @keyframes updatePopIn {
+      from { opacity: 0; transform: translateY(10px) scale(0.98); }
+      to { opacity: 1; transform: translateY(0) scale(1); }
+    }
     .update-banner {
-      flex-shrink: 0;
+      position: fixed;
+      right: 14px;
+      bottom: 56px;
+      z-index: 30;
+      width: 356px;
+      max-width: calc(100vw - 28px);
       display: none;
-      align-items: center;
-      justify-content: space-between;
-      gap: 8px;
-      padding: 6px 12px;
-      border-bottom: 1px solid var(--border-soft);
-      background: var(--accent-bg);
+      flex-direction: column;
+      gap: 9px;
+      padding: 13px 14px;
+      border-radius: 12px;
+      border: 1px solid var(--border);
+      background: var(--bg-elevated);
       color: var(--text);
+      box-shadow: 0 12px 32px rgba(0, 0, 0, 0.28), 0 0 0 1px color-mix(in srgb, var(--border-soft) 65%, transparent);
       font-size: 12px;
-      flex-wrap: wrap;
+      animation: updatePopIn 0.2s cubic-bezier(0.22, 1, 0.36, 1);
     }
     .update-banner.visible { display: flex; }
-    .update-banner.done { background: var(--success-bg); color: var(--success); }
-    .update-banner.err { background: var(--danger-bg); color: var(--danger); }
-    .update-banner-text { min-width: 0; flex: 1; line-height: 1.4; }
-    .update-banner-actions { display: inline-flex; align-items: center; gap: 6px; flex-shrink: 0; }
+    .update-banner.done { border-color: var(--ft-ok-bd); }
+    .update-banner.err { border-color: var(--ft-danger-bd); }
+    .update-banner-head {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 6px 8px;
+      flex-wrap: wrap;
+    }
+    .update-banner-title-wrap {
+      display: inline-flex;
+      align-items: center;
+      gap: 7px;
+      min-width: 0;
+      font-weight: 650;
+      font-size: 13px;
+      color: var(--text);
+    }
+    .update-banner-dot {
+      width: 7px;
+      height: 7px;
+      border-radius: 50%;
+      flex-shrink: 0;
+      background: var(--ft-in);
+      box-shadow: 0 0 6px var(--ft-in);
+    }
+    .update-banner.done .update-banner-dot { background: var(--ft-ok); box-shadow: 0 0 6px var(--ft-ok); }
+    .update-banner.err .update-banner-dot { background: var(--ft-danger); box-shadow: 0 0 6px var(--ft-danger); }
+    .update-banner-ver {
+      flex-shrink: 0;
+      font-family: var(--font-mono);
+      font-size: 11px;
+      font-weight: 550;
+      font-variant-numeric: tabular-nums;
+      padding: 1px 7px;
+      border-radius: 999px;
+      background: var(--bg-panel);
+      color: var(--text-muted);
+      border: 1px solid var(--border-soft);
+      white-space: nowrap;
+    }
+    .update-banner-text {
+      min-width: 0;
+      line-height: 1.5;
+      color: var(--text-muted);
+      word-break: break-word;
+    }
+    .update-banner.err .update-banner-text { color: var(--danger); }
+    .update-banner-actions {
+      display: flex;
+      align-items: center;
+      justify-content: flex-end;
+      gap: 6px;
+      flex-wrap: wrap;
+      margin-top: 2px;
+    }
+    .update-ghost-btn {
+      border: 1px solid transparent;
+      background: transparent;
+      color: var(--text-dim);
+      border-radius: 7px;
+      height: 26px;
+      padding: 0 8px;
+      font-family: var(--font-ui);
+      font-size: 11.5px;
+      font-weight: 500;
+      cursor: pointer;
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+    }
+    .update-ghost-btn:hover { background: var(--bg-hover); color: var(--text); }
     .update-primary-btn {
       border: 1px solid var(--accent);
       background: var(--accent);
       color: var(--bg);
-      border-radius: 6px;
-      padding: 2px 9px;
+      border-radius: 7px;
+      height: 26px;
+      padding: 0 11px;
+      font-family: var(--font-ui);
       font-size: 11.5px;
       font-weight: 600;
       cursor: pointer;
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
     }
     .update-primary-btn:hover:not(:disabled) { opacity: 0.9; }
     .update-primary-btn:disabled { opacity: 0.6; cursor: default; }
@@ -1558,10 +1641,11 @@
       .bottombar { flex-wrap: wrap; padding: 7px 8px; gap: 6px; }
       .bottom-right { width: 100%; justify-content: flex-end; }
       .scroll-bottom-btn { bottom: 92px; }
+      .update-banner { left: 10px; right: 10px; width: auto; bottom: 86px; }
     }
 
     @media (prefers-reduced-motion: reduce) {
-      .status-dot.running, .thinking-pulse, .ft-speed-dot, .round-pill.running .round-pill-dot, .icon-btn.spinning svg, .act-ico.live, .pi-card.live::before { animation: none; }
+      .status-dot.running, .thinking-pulse, .ft-speed-dot, .round-pill.running .round-pill-dot, .icon-btn.spinning svg, .act-ico.live, .pi-card.live::before, .update-banner { animation: none; }
       .scroll-area { scroll-behavior: auto; }
       .scroll-bottom-btn, .process-chevron, .markdown-code-fold svg, .toast, .bottom-glow-fill, .ft-ring-arc { transition: none; }
     }
@@ -1592,15 +1676,6 @@
           <button id="autoFollowBtn" class="icon-btn on" title="新任务启动时自动切换仓库" aria-label="切换跨仓库自动跟随" aria-pressed="true"><svg width="11" height="11" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="8" cy="8" r="2"/><path d="M4.8 4.8a4.5 4.5 0 0 0 0 6.4M11.2 4.8a4.5 4.5 0 0 1 0 6.4"/></svg><span>跟随</span></button>
           <button id="refreshBtn" class="icon-btn tb-icon-only" title="立即刷新" aria-label="立即刷新"><svg width="11.5" height="11.5" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M13.5 8a5.5 5.5 0 1 1-1.3-3.55"/><path d="M13.5 2.5v2.8h-2.8"/></svg></button>
         </div>
-      </div>
-    </div>
-
-    <div id="updateBanner" class="update-banner" role="status" aria-live="polite">
-      <span id="updateBannerText" class="update-banner-text"></span>
-      <div class="update-banner-actions">
-        <button id="updateNotesBtn" type="button" class="icon-btn" style="display:none" aria-label="查看更新说明">说明</button>
-        <button id="updateApplyBtn" type="button" class="update-primary-btn" style="display:none" aria-label="一键更新插件">一键更新</button>
-        <button id="updateDismissBtn" type="button" class="icon-btn" aria-label="关闭更新提示">×</button>
       </div>
     </div>
 
@@ -1635,6 +1710,21 @@
           <button id="sendBtn" type="button" class="ft-act-btn ft-act-cta" style="display:none" title="将当前任务状态发送到 Antigravity 对话" aria-label="发送状态回对话"><svg width="11" height="11" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M14 2L7.2 8.8M14 2l-4.2 12-2.6-5.2L2 6.2 14 2z"/></svg><span>发回对话</span></button>
         </div>
       </div>
+    </div>
+  </div>
+  <div id="updateBanner" class="update-banner" role="status" aria-live="polite">
+    <div class="update-banner-head">
+      <div class="update-banner-title-wrap">
+        <span class="update-banner-dot" aria-hidden="true"></span>
+        <span id="updateBannerTitle">发现 Agy Pi Flow 新版本</span>
+      </div>
+      <span id="updateBannerVersion" class="update-banner-ver"></span>
+    </div>
+    <div id="updateBannerText" class="update-banner-text"></div>
+    <div class="update-banner-actions">
+      <button id="updateDismissBtn" type="button" class="update-ghost-btn" aria-label="忽略此版本">忽略此版本</button>
+      <button id="updateNotesBtn" type="button" class="icon-btn" style="display:none" aria-label="查看更新说明">更新说明</button>
+      <button id="updateApplyBtn" type="button" class="update-primary-btn" style="display:none" aria-label="一键更新插件">一键更新</button>
     </div>
   </div>
   <div id="toast" class="toast" role="status" aria-live="polite"></div>

@@ -188,6 +188,8 @@ const el = {
   autoFollowBtn: document.getElementById('autoFollowBtn') as HTMLButtonElement,
   refreshBtn: document.getElementById('refreshBtn') as HTMLButtonElement,
   updateBanner: document.getElementById('updateBanner')!,
+  updateBannerTitle: document.getElementById('updateBannerTitle')!,
+  updateBannerVersion: document.getElementById('updateBannerVersion')!,
   updateBannerText: document.getElementById('updateBannerText')!,
   updateNotesBtn: document.getElementById('updateNotesBtn') as HTMLButtonElement,
   updateApplyBtn: document.getElementById('updateApplyBtn') as HTMLButtonElement,
@@ -251,6 +253,9 @@ let updateInfo: UpdateCheckResult | null = null;
 let updateInstalling = false;
 let dismissedUpdateVersion: string | null = null;
 let updateErrorText: string | null = null;
+let updateCheckTimer: number | null = null;
+let lastUpdateCheckAt = 0;
+const UPDATE_CHECK_INTERVAL_MS = 30 * 60 * 1000;
 
 function taskKey(repo: string | null = currentRepo, slug: string | null = currentSlug): string {
   return `${repo || ''}::${slug || 'default'}`;
@@ -2040,15 +2045,27 @@ function renderUpdateBanner(): void {
   el.versionBtn.classList.toggle('has-update', Boolean(info?.has_update));
 
   el.updateBanner.className = 'update-banner';
+  el.updateBannerTitle.textContent = '发现 Agy Pi Flow 新版本';
+  el.updateBannerVersion.textContent = '';
+  el.updateBannerVersion.style.display = 'none';
   el.updateNotesBtn.style.display = 'none';
   el.updateApplyBtn.style.display = 'none';
   el.updateApplyBtn.disabled = false;
+  el.updateDismissBtn.textContent = '忽略此版本';
 
   if (!info) return;
 
+  const targetVer = info.installed_version || info.latest_version || '';
+  if (targetVer) {
+    el.updateBannerVersion.textContent = `v${curVer} → v${targetVer}`;
+    el.updateBannerVersion.style.display = 'inline-flex';
+  }
+
   if (updateErrorText) {
     el.updateBanner.classList.add('visible', 'err');
+    el.updateBannerTitle.textContent = 'Agy Pi Flow 更新失败';
     el.updateBannerText.textContent = updateErrorText;
+    el.updateDismissBtn.textContent = '关闭';
     if (info.release_url) {
       el.updateNotesBtn.style.display = 'inline-flex';
       el.updateNotesBtn.textContent = 'Release';
@@ -2062,7 +2079,9 @@ function renderUpdateBanner(): void {
 
   if (info.restart_required && info.installed_version) {
     el.updateBanner.classList.add('visible', 'done');
+    el.updateBannerTitle.textContent = 'Agy Pi Flow 更新完成';
     el.updateBannerText.textContent = `已更新至 v${info.installed_version}，请重载插件或重启 Antigravity 生效`;
+    el.updateDismissBtn.textContent = '知道了';
     if (info.release_url) {
       el.updateNotesBtn.style.display = 'inline-flex';
       el.updateNotesBtn.textContent = 'Release';
@@ -2072,12 +2091,14 @@ function renderUpdateBanner(): void {
 
   if (info.has_update && info.latest_version && dismissedUpdateVersion !== info.latest_version) {
     el.updateBanner.classList.add('visible');
+    el.updateBannerTitle.textContent = '发现 Agy Pi Flow 新版本';
     el.updateBannerText.textContent = info.is_git_checkout
       ? `发现新版本 v${info.latest_version}（当前 v${curVer}，开发仓库请 git pull && ./install.sh）`
-      : `发现新版本 v${info.latest_version}（当前 v${curVer}）`;
+      : `发现新版本 v${info.latest_version}（当前 v${curVer}），点击一键更新即可升级。`;
+    el.updateDismissBtn.textContent = '忽略此版本';
     if (info.release_url) {
       el.updateNotesBtn.style.display = 'inline-flex';
-      el.updateNotesBtn.textContent = '说明';
+      el.updateNotesBtn.textContent = '更新说明';
     }
     if (!info.is_git_checkout) {
       el.updateApplyBtn.style.display = 'inline-flex';
@@ -2088,6 +2109,7 @@ function renderUpdateBanner(): void {
 }
 
 async function checkPluginUpdate(force = false): Promise<UpdateCheckResult | null> {
+  lastUpdateCheckAt = Date.now();
   try {
     const res = await app.callServerTool({
       name: 'check_plugin_update',
@@ -2163,6 +2185,8 @@ el.updateNotesBtn.addEventListener('click', () => {
 el.updateDismissBtn.addEventListener('click', () => {
   if (updateErrorText) {
     updateErrorText = null;
+  } else if (updateInfo?.restart_required) {
+    updateInfo = {...updateInfo, restart_required: false};
   } else if (updateInfo?.latest_version) {
     dismissedUpdateVersion = updateInfo.latest_version;
   }
@@ -2204,8 +2228,22 @@ el.sendBtn.addEventListener('click', async () => {
   }
 });
 
+function scheduleNextUpdateCheck(): void {
+  if (updateCheckTimer !== null) window.clearTimeout(updateCheckTimer);
+  updateCheckTimer = window.setTimeout(() => {
+    updateCheckTimer = null;
+    if (!document.hidden && !updateInstalling) void checkPluginUpdate(false);
+    scheduleNextUpdateCheck();
+  }, UPDATE_CHECK_INTERVAL_MS);
+}
+
 document.addEventListener('visibilitychange', () => {
-  if (!document.hidden) void pollOnce(false);
+  if (!document.hidden) {
+    void pollOnce(false);
+    if (!updateInstalling && Date.now() - lastUpdateCheckAt >= UPDATE_CHECK_INTERVAL_MS) {
+      void checkPluginUpdate(false);
+    }
+  }
 });
 
 // Register MCP Apps handlers BEFORE connect()
@@ -2264,6 +2302,7 @@ async function init(): Promise<void> {
     scheduleNextPoll();
   }
   void checkPluginUpdate(false);
+  scheduleNextUpdateCheck();
 }
 
 void init();

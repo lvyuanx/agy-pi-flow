@@ -501,7 +501,10 @@ test('GitHub Release update banner displays available update, handles one-click 
   });
   await checkPromise;
   assert.ok(api.el.updateBanner.classList.contains('visible'));
+  assert.equal(api.el.updateBannerTitle.textContent, '发现 Agy Pi Flow 新版本');
+  assert.equal(api.el.updateBannerVersion.textContent, 'v1.3.0 → v1.4.0');
   assert.match(api.el.updateBannerText.textContent, /发现新版本 v1\.4\.0/);
+  assert.equal(api.el.updateDismissBtn.textContent, '忽略此版本');
   assert.equal(api.el.versionBtn.textContent, 'v1.3.0 ↑');
   assert.equal(api.el.updateApplyBtn.textContent, '一键更新');
 
@@ -511,16 +514,21 @@ test('GitHub Release update banner displays available update, handles one-click 
   requests.at(-1).resolve({structuredContent: {ok: false, error: 'SHA256 校验失败', rolled_back: true}});
   await failInstall;
   assert.ok(api.el.updateBanner.classList.contains('err'));
+  assert.equal(api.el.updateBannerTitle.textContent, 'Agy Pi Flow 更新失败');
   assert.match(api.el.updateBannerText.textContent, /SHA256 校验失败.*已自动回滚/);
 
-  // Retry succeeds -> shows green restart-required banner
+  // Retry succeeds -> shows green restart-required card
   const okInstall = api.installPluginUpdate();
   requests.at(-1).resolve({
     structuredContent: {ok: true, installed_version: '1.4.0', restart_required: true, message: '已更新至 v1.4.0'},
   });
   await okInstall;
   assert.ok(api.el.updateBanner.classList.contains('done'));
+  assert.equal(api.el.updateBannerTitle.textContent, 'Agy Pi Flow 更新完成');
+  assert.equal(api.el.updateDismissBtn.textContent, '知道了');
   assert.match(api.el.updateBannerText.textContent, /已更新至 v1\.4\.0.*重启 Antigravity 生效/);
+  const tpl = fs.readFileSync(new URL('../ui/src/template.html', import.meta.url), 'utf8');
+  assert.match(tpl, /\.update-banner\s*\{[^}]*position:\s*fixed;[^}]*right:\s*14px;[^}]*bottom:\s*56px;/s);
 });
 
 test('Scheme C footer renders 13px dual SVG rings for context and cache hit plus live/avg tok/s speed and glow bar', () => {
