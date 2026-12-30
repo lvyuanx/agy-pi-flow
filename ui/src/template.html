@@ -40,8 +40,11 @@
       --ft-bar: var(--color-background-secondary, #f8fafc);
       --ft-track: rgba(15, 23, 42, 0.12);
       --ft-repo: #4338ca;
+      --ft-repo-bg: rgba(79, 70, 229, 0.09);
+      --ft-repo-bd: rgba(79, 70, 229, 0.24);
       --ft-in: #0284c7;
       --ft-out: #7c3aed;
+      --ft-out-bg: rgba(124, 58, 237, 0.09);
       --ft-read: #059669;
       --ft-write: #d97706;
       --ft-cost: #b45309;
@@ -50,9 +53,15 @@
       --ft-speed-bg: rgba(8, 145, 178, 0.1);
       --ft-speed-bd: rgba(8, 145, 178, 0.3);
       --ft-ok: #059669;
+      --ft-ok-bg: rgba(5, 150, 105, 0.1);
+      --ft-ok-bd: rgba(5, 150, 105, 0.28);
       --ft-mid: #0284c7;
       --ft-warn: #d97706;
+      --ft-warn-bg: rgba(217, 119, 6, 0.11);
+      --ft-warn-bd: rgba(217, 119, 6, 0.3);
       --ft-danger: #dc2626;
+      --ft-danger-bg: rgba(220, 38, 38, 0.1);
+      --ft-danger-bd: rgba(220, 38, 38, 0.3);
       --ft-cta-text: #1d4ed8;
       --ft-cta-bg: rgba(37, 99, 235, 0.1);
       --ft-cta-bd: rgba(37, 99, 235, 0.34);
@@ -95,8 +104,11 @@
       --ft-bar: color-mix(in srgb, var(--bg) 72%, var(--bg-panel));
       --ft-track: rgba(148, 163, 184, 0.22);
       --ft-repo: #818cf8;
+      --ft-repo-bg: rgba(99, 102, 241, 0.14);
+      --ft-repo-bd: rgba(129, 140, 248, 0.3);
       --ft-in: #38bdf8;
       --ft-out: #c084fc;
+      --ft-out-bg: rgba(192, 132, 252, 0.15);
       --ft-read: #34d399;
       --ft-write: #fbbf24;
       --ft-cost: #fcd34d;
@@ -105,9 +117,15 @@
       --ft-speed-bg: rgba(34, 211, 238, 0.13);
       --ft-speed-bd: rgba(34, 211, 238, 0.36);
       --ft-ok: #34d399;
+      --ft-ok-bg: rgba(52, 211, 153, 0.13);
+      --ft-ok-bd: rgba(52, 211, 153, 0.34);
       --ft-mid: #38bdf8;
       --ft-warn: #fbbf24;
+      --ft-warn-bg: rgba(251, 191, 36, 0.14);
+      --ft-warn-bd: rgba(251, 191, 36, 0.35);
       --ft-danger: #fb7185;
+      --ft-danger-bg: rgba(251, 113, 133, 0.15);
+      --ft-danger-bd: rgba(251, 113, 133, 0.36);
       --ft-cta-text: #7dd3fc;
       --ft-cta-bg: rgba(56, 189, 248, 0.14);
       --ft-cta-bd: rgba(56, 189, 248, 0.38);
@@ -134,53 +152,79 @@
       position: relative;
     }
 
-    /* Minimal Pi Web topbar */
+    /* Scheme 2 Topbar: Pill Task Selector + Underline Glow Tabs + Colored Icon Tools */
     .topbar {
       flex-shrink: 0;
-      height: 40px;
-      padding: 0 12px;
+      min-height: 40px;
+      padding: 6px 12px;
       display: flex;
       align-items: center;
       justify-content: space-between;
-      gap: 8px;
+      gap: 10px;
       border-bottom: 1px solid var(--border-soft);
-      background: var(--bg);
+      background: var(--ft-bar);
     }
     .topbar-left {
       display: flex;
       align-items: center;
-      gap: 8px;
+      gap: 6px;
       min-width: 0;
       flex: 1;
     }
+    .task-pill {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      min-width: 0;
+      max-width: 320px;
+      flex: 0 1 auto;
+      height: 26px;
+      padding: 0 8px;
+      border-radius: 999px;
+      background: var(--bg-panel);
+      border: 1px solid var(--border);
+      transition: border-color 0.18s ease, background 0.15s ease;
+    }
+    .task-pill:hover, .task-pill:focus-within { background: var(--bg-hover); }
+    .task-pill.running { border-color: var(--ft-speed-bd); }
+    .task-pill.ok { border-color: var(--ft-ok-bd); }
+    .task-pill.warn { border-color: var(--ft-warn-bd); }
+    .task-pill.err { border-color: var(--ft-danger-bd); }
+
     .status-dot {
-      width: 8px;
-      height: 8px;
+      width: 6.5px;
+      height: 6.5px;
       border-radius: 50%;
       flex-shrink: 0;
       background: var(--text-dim);
     }
     .status-dot.running {
-      background: var(--accent);
-      box-shadow: 0 0 0 3px var(--accent-bg);
-      animation: pulse 1.3s ease-in-out infinite;
+      background: var(--ft-speed);
+      box-shadow: 0 0 6px var(--ft-speed);
+      animation: pulse 1.25s ease-in-out infinite;
     }
-    .status-dot.ok { background: var(--success); }
-    .status-dot.warn { background: var(--warning); }
-    .status-dot.err { background: var(--danger); }
+    .status-dot.ok { background: var(--ft-ok); box-shadow: 0 0 5px var(--ft-ok); }
+    .status-dot.warn { background: var(--ft-warn); box-shadow: 0 0 5px var(--ft-warn); }
+    .status-dot.err { background: var(--ft-danger); box-shadow: 0 0 5px var(--ft-danger); }
     @keyframes pulse {
       0%, 100% { opacity: 1; transform: scale(1); }
       50% { opacity: 0.45; transform: scale(0.8); }
     }
+    @keyframes spinOnce {
+      from { transform: rotate(0deg); }
+      to { transform: rotate(360deg); }
+    }
 
     select.task-select {
+      appearance: none;
+      -webkit-appearance: none;
       background: transparent;
-      color: var(--text);
-      border: 1px solid transparent;
-      border-radius: 6px;
-      padding: 3px 6px;
-      font-size: 12.5px;
-      font-weight: 500;
+      color: var(--ft-repo);
+      border: none;
+      padding: 0;
+      font-family: var(--font-mono);
+      font-size: 11.5px;
+      font-weight: 600;
       flex: 1;
       min-width: 0;
       max-width: 100%;
@@ -188,54 +232,127 @@
       outline: none;
       text-overflow: ellipsis;
     }
-    select.task-select:hover, select.task-select:focus {
-      background: var(--bg-panel);
-      border-color: var(--border-soft);
+    .round-pill-tag {
+      display: none;
+      align-items: center;
+      padding: 0 5px;
+      height: 16px;
+      border-radius: 999px;
+      font-family: var(--font-mono);
+      font-size: 10px;
+      font-weight: 700;
+      color: var(--ft-out);
+      background: var(--ft-out-bg);
+      flex-shrink: 0;
+      font-variant-numeric: tabular-nums;
+    }
+    .round-pill-tag.visible { display: inline-flex; }
+    .task-chevron {
+      color: var(--text-dim);
+      display: inline-flex;
+      flex-shrink: 0;
+      pointer-events: none;
     }
 
     .topbar-right {
       display: flex;
       align-items: center;
-      gap: 6px;
+      gap: 10px;
       flex-shrink: 0;
     }
     .seg {
       display: inline-flex;
-      background: var(--bg-panel);
-      border: 1px solid var(--border-soft);
-      border-radius: 7px;
-      padding: 2px;
-      gap: 2px;
+      align-items: center;
+      gap: 12px;
     }
     .seg-btn {
+      position: relative;
+      height: 26px;
       border: none;
       background: transparent;
       color: var(--text-dim);
+      font-family: var(--font-ui);
       font-size: 11.5px;
-      font-weight: 500;
-      padding: 2px 9px;
-      border-radius: 5px;
-      cursor: pointer;
-    }
-    .seg-btn.active {
-      background: var(--bg-hover);
-      color: var(--text);
-    }
-
-    .icon-btn {
-      border: 1px solid var(--border-soft);
-      background: transparent;
-      color: var(--text-dim);
-      border-radius: 6px;
-      padding: 2px 7px;
-      font-size: 11.5px;
+      font-weight: 600;
+      padding: 0 2px;
       cursor: pointer;
       display: inline-flex;
       align-items: center;
       gap: 4px;
+      white-space: nowrap;
+      transition: color 0.15s ease;
     }
-    .icon-btn:hover { background: var(--bg-panel); color: var(--text); }
-    .icon-btn.on { border-color: var(--accent); color: var(--accent); background: var(--accent-bg); }
+    .seg-btn:hover { color: var(--text); }
+    .seg-btn.active { color: var(--ft-cta-text); }
+    .seg-btn.active::after {
+      content: "";
+      position: absolute;
+      left: 0;
+      right: 0;
+      bottom: -7px;
+      height: 2px;
+      border-radius: 2px;
+      background: var(--ft-in);
+      box-shadow: 0 0 6px var(--ft-in);
+    }
+    .seg-btn[data-view="files"].active { color: var(--ft-out); }
+    .seg-btn[data-view="files"].active::after {
+      background: var(--ft-out);
+      box-shadow: 0 0 6px var(--ft-out);
+    }
+    .files-count-badge {
+      display: none;
+      align-items: center;
+      padding: 0 5px;
+      height: 15px;
+      border-radius: 999px;
+      font-family: var(--font-mono);
+      font-size: 10px;
+      font-weight: 700;
+      background: var(--ft-out-bg);
+      color: var(--ft-out);
+      font-variant-numeric: tabular-nums;
+    }
+    .files-count-badge.visible { display: inline-flex; }
+
+    .tb-tools {
+      display: inline-flex;
+      align-items: center;
+      gap: 4px;
+      flex-shrink: 0;
+    }
+    .icon-btn {
+      border: 1px solid var(--border);
+      background: var(--bg-panel);
+      color: var(--text-muted);
+      border-radius: 6px;
+      height: 24px;
+      padding: 0 7px;
+      font-family: var(--font-ui);
+      font-size: 11px;
+      font-weight: 500;
+      cursor: pointer;
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      gap: 4px;
+      white-space: nowrap;
+      transition: background 0.14s, color 0.14s, border-color 0.14s;
+    }
+    .icon-btn:hover { background: var(--bg-hover); color: var(--text); }
+    .icon-btn.tb-icon-only { width: 26px; padding: 0; }
+    .icon-btn.on {
+      border-color: var(--ft-ok-bd);
+      color: var(--ft-ok);
+      background: var(--ft-ok-bg);
+      font-weight: 600;
+    }
+    .icon-btn.tb-search.on {
+      border-color: var(--ft-warn-bd);
+      color: var(--ft-warn);
+      background: var(--ft-warn-bg);
+    }
+    .icon-btn.spinning svg { animation: spinOnce 0.48s ease; }
 
     /* Transcript scroller */
     .scroll-area {
@@ -768,29 +885,46 @@
       flex-shrink: 0;
     }
     .round-pill {
+      display: inline-flex;
+      align-items: center;
+      gap: 4px;
       border: 1px solid var(--border-soft);
       background: var(--bg-panel);
       color: var(--text-muted);
       border-radius: 999px;
       padding: 1px 8px;
-      font-size: 11px;
+      font-size: 10.5px;
+      font-weight: 600;
       font-family: var(--font-mono);
       cursor: pointer;
       flex-shrink: 0;
+      transition: border-color 0.14s, color 0.14s, background 0.14s;
     }
-    .round-pill:hover { border-color: var(--accent); color: var(--accent); }
-    .round-pill.running { border-color: var(--accent); color: var(--accent); background: var(--accent-bg); }
-    .round-pill.err { border-color: var(--danger); color: var(--danger); }
+    .round-pill-dot {
+      width: 4.5px;
+      height: 4.5px;
+      border-radius: 50%;
+      background: currentColor;
+      flex-shrink: 0;
+    }
+    .round-pill:hover { border-color: var(--ft-in); color: var(--ft-in); }
+    .round-pill.ok { border-color: var(--ft-ok-bd); color: var(--ft-ok); background: var(--ft-ok-bg); }
+    .round-pill.running { border-color: var(--ft-speed-bd); color: var(--ft-speed); background: var(--ft-speed-bg); }
+    .round-pill.running .round-pill-dot { animation: pulse 1.25s ease-in-out infinite; }
+    .round-pill.warn { border-color: var(--ft-warn-bd); color: var(--ft-warn); background: var(--ft-warn-bg); }
+    .round-pill.err { border-color: var(--ft-danger-bd); color: var(--ft-danger); background: var(--ft-danger-bg); }
 
     .unread-badge {
       display: none;
       align-items: center;
       padding: 1px 6px;
       border-radius: 999px;
-      background: var(--accent-bg);
-      color: var(--accent);
-      font-size: 10.5px;
-      font-weight: 600;
+      background: var(--ft-warn-bg);
+      border: 1px solid var(--ft-warn-bd);
+      color: var(--ft-warn);
+      font-family: var(--font-mono);
+      font-size: 10px;
+      font-weight: 700;
       flex-shrink: 0;
     }
     .unread-badge.visible { display: inline-flex; }
@@ -1259,8 +1393,10 @@
     /* Narrow side-pane responsive layout (320px - 420px) */
     @media (max-width: 420px) {
       .topbar { height: auto; min-height: 38px; padding: 6px 8px; flex-wrap: wrap; gap: 6px; }
-      .topbar-left { min-width: 140px; }
+      .topbar-left { min-width: 140px; width: 100%; }
+      .task-pill { max-width: 100%; flex: 1; }
       .topbar-right { width: 100%; justify-content: space-between; }
+      .seg-btn.active::after { bottom: -6px; }
       .scroll-area { padding: 12px 10px 72px; }
       .user-bubble { max-width: 94%; padding: 7px 10px; font-size: 13.5px; }
       .assistant-footer { flex-wrap: wrap; gap: 4px 8px; }
@@ -1273,7 +1409,7 @@
     }
 
     @media (prefers-reduced-motion: reduce) {
-      .status-dot.running, .thinking-pulse, .ft-speed-dot { animation: none; }
+      .status-dot.running, .thinking-pulse, .ft-speed-dot, .round-pill.running .round-pill-dot, .icon-btn.spinning svg { animation: none; }
       .scroll-area { scroll-behavior: auto; }
       .scroll-bottom-btn, .process-chevron, .markdown-code-fold svg, .toast, .bottom-glow-fill, .ft-ring-arc { transition: none; }
     }
@@ -1284,20 +1420,26 @@
   <div class="shell">
     <div class="topbar">
       <div class="topbar-left">
-        <span id="statusDot" class="status-dot" role="status" aria-label="空闲"></span>
-        <select id="taskSelect" class="task-select" title="切换当前仓库的历史任务" aria-label="切换任务">
-          <option value="">Agy Pi Flow</option>
-        </select>
+        <div id="taskPill" class="task-pill">
+          <span id="statusDot" class="status-dot" role="status" aria-label="空闲"></span>
+          <select id="taskSelect" class="task-select" title="切换当前仓库的历史任务" aria-label="切换任务">
+            <option value="">Agy Pi Flow</option>
+          </select>
+          <span id="roundBadge" class="round-pill-tag" aria-hidden="true"></span>
+          <span class="task-chevron" aria-hidden="true"><svg width="10" height="10" viewBox="0 0 12 12" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><path d="M3 4.5 6 7.5 9 4.5"/></svg></span>
+        </div>
         <span id="unreadBadge" class="unread-badge" aria-live="polite"></span>
       </div>
       <div class="topbar-right">
         <div class="seg" role="tablist" aria-label="视图切换">
-          <button class="seg-btn active" data-view="chat" role="tab" aria-selected="true">对话</button>
-          <button class="seg-btn" data-view="files" id="filesTabBtn" role="tab" aria-selected="false">改动</button>
+          <button class="seg-btn active" data-view="chat" role="tab" aria-selected="true"><svg width="11" height="11" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M2.5 3.5h11a1 1 0 0 1 1 1v6.5a1 1 0 0 1-1 1H6l-3.5 2.5V4.5a1 1 0 0 1 1-1z"/></svg><span>对话</span></button>
+          <button class="seg-btn" data-view="files" id="filesTabBtn" role="tab" aria-selected="false"><svg width="11" height="11" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4.5 3v10M11.5 3v10M2.5 6h4M9.5 10h4M4.5 4v4"/></svg><span>改动</span><span id="filesCountBadge" class="files-count-badge"></span></button>
         </div>
-        <button id="searchToggleBtn" class="icon-btn" title="搜索对话内容 (Cmd/Ctrl+F)" aria-label="搜索对话内容">搜</button>
-        <button id="autoFollowBtn" class="icon-btn on" title="新任务启动时自动切换仓库" aria-label="切换跨仓库自动跟随" aria-pressed="true">跟随</button>
-        <button id="refreshBtn" class="icon-btn" title="立即刷新" aria-label="立即刷新">↻</button>
+        <div class="tb-tools">
+          <button id="searchToggleBtn" class="icon-btn tb-icon-only tb-search" title="搜索对话内容 (Cmd/Ctrl+F)" aria-label="搜索对话内容"><svg width="11.5" height="11.5" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="7" cy="7" r="4.5"/><path d="M10.5 10.5 14 14"/></svg></button>
+          <button id="autoFollowBtn" class="icon-btn on" title="新任务启动时自动切换仓库" aria-label="切换跨仓库自动跟随" aria-pressed="true"><svg width="11" height="11" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="8" cy="8" r="2"/><path d="M4.8 4.8a4.5 4.5 0 0 0 0 6.4M11.2 4.8a4.5 4.5 0 0 1 0 6.4"/></svg><span>跟随</span></button>
+          <button id="refreshBtn" class="icon-btn tb-icon-only" title="立即刷新" aria-label="立即刷新"><svg width="11.5" height="11.5" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M13.5 8a5.5 5.5 0 1 1-1.3-3.55"/><path d="M13.5 2.5v2.8h-2.8"/></svg></button>
+        </div>
       </div>
     </div>
 

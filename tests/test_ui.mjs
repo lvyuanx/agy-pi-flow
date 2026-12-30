@@ -453,3 +453,41 @@ test('Scheme C footer renders 13px dual SVG rings for context and cache hit plus
   assert.equal(api.el.bottomGlow.className, 'bottom-glow-fill danger');
   assert.equal(api.el.bottomGlow.style.width, '85%');
 });
+
+test('Scheme 2 topbar syncs taskPill status tone, roundBadge, filesCountBadge, and colored roundNav pills', () => {
+  const {api} = harness();
+  api.select('/workspace/agy-pi-flow', 'topbar-v2');
+  api.renderChrome({
+    repo: '/workspace/agy-pi-flow',
+    slug: 'topbar-v2',
+    state: {status: 'running', running: true, round: 2, files_changed: ['a.ts', 'b.ts', 'c.ts']},
+    rounds: [
+      round({round: 1, status: 'ok', running: false}),
+      round({round: 2, status: 'running', running: true}),
+    ],
+    tasks_summary: {repo: '/workspace/agy-pi-flow', tasks_count: 1, grand_tokens: 100, grand_cost: 0.01, tasks: []},
+  });
+
+  assert.equal(api.el.taskPill.className, 'task-pill running');
+  assert.equal(api.el.statusDot.className, 'status-dot running');
+  assert.ok(api.el.roundBadge.classList.contains('visible'));
+  assert.equal(api.el.roundBadge.textContent, 'r2');
+  assert.ok(api.el.filesCountBadge.classList.contains('visible'));
+  assert.equal(api.el.filesCountBadge.textContent, '3');
+  const pills = api.el.roundNav.querySelectorAll('.round-pill');
+  assert.equal(pills.length, 2);
+  assert.ok(pills[0].classList.contains('ok'));
+  assert.ok(pills[1].classList.contains('running'));
+
+  // Error status updates pill border tone and hides empty file badge
+  api.renderChrome({
+    repo: '/workspace/agy-pi-flow',
+    slug: 'topbar-v2',
+    state: {status: 'error', running: false, round: 1, files_changed: []},
+    rounds: [round({round: 1, status: 'error', running: false})],
+    tasks_summary: {repo: '/workspace/agy-pi-flow', tasks_count: 1, grand_tokens: 100, grand_cost: 0.01, tasks: []},
+  });
+  assert.equal(api.el.taskPill.className, 'task-pill err');
+  assert.equal(api.el.filesCountBadge.classList.contains('visible'), false);
+  assert.equal(api.el.filesCountBadge.textContent, '');
+});

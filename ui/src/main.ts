@@ -168,10 +168,13 @@ interface UpdateInstallResult {
 const app = new App({name: 'agy-pi-flow', version: '1.3.0'}, {});
 
 const el = {
+  taskPill: document.getElementById('taskPill')!,
   statusDot: document.getElementById('statusDot')!,
   taskSelect: document.getElementById('taskSelect') as HTMLSelectElement,
+  roundBadge: document.getElementById('roundBadge')!,
   unreadBadge: document.getElementById('unreadBadge')!,
   filesTabBtn: document.getElementById('filesTabBtn') as HTMLButtonElement,
+  filesCountBadge: document.getElementById('filesCountBadge')!,
   searchToggleBtn: document.getElementById('searchToggleBtn') as HTMLButtonElement,
   autoFollowBtn: document.getElementById('autoFollowBtn') as HTMLButtonElement,
   refreshBtn: document.getElementById('refreshBtn') as HTMLButtonElement,
@@ -1531,10 +1534,16 @@ function renderRoundNav(payload: MonitorPayload): void {
     const btn = document.createElement('button');
     btn.type = 'button';
     btn.className = 'round-pill';
-    if (r.running) btn.classList.add('running');
-    else if (r.status === 'error' || r.status === 'model_mismatch') btn.classList.add('err');
-    const st = formatTaskStatus(r.running ? 'running' : r.status);
-    btn.textContent = `R${r.round} ${st.icon}`;
+    const rStatus = (r.running ? 'running' : (r.status || 'ok')).toLowerCase();
+    if (rStatus === 'running') btn.classList.add('running');
+    else if (rStatus === 'ok') btn.classList.add('ok');
+    else if (rStatus === 'timeout' || rStatus === 'fallback' || rStatus === 'budget_exceeded' || rStatus === 'interrupted') btn.classList.add('warn');
+    else if (rStatus === 'error' || rStatus === 'model_mismatch') btn.classList.add('err');
+    const st = formatTaskStatus(rStatus);
+    const dot = document.createElement('span');
+    dot.className = 'round-pill-dot';
+    dot.setAttribute('aria-hidden', 'true');
+    btn.append(dot, document.createTextNode(`R${r.round} ${st.label}`));
     btn.title = `跳转到 Round ${r.round}（${st.label}）`;
     btn.setAttribute('aria-label', `跳转到第 ${r.round} 轮，状态${st.label}`);
     const targetKey = `${tKey}::r${r.round}`;
@@ -1680,16 +1689,28 @@ function renderChrome(payload: MonitorPayload): void {
   const st = payload.state;
   const s = (st?.status || 'idle').toLowerCase();
   const stInfo = formatTaskStatus(s);
-  el.statusDot.className = 'status-dot';
-  if (s === 'running') el.statusDot.classList.add('running');
-  else if (s === 'ok') el.statusDot.classList.add('ok');
-  else if (s === 'timeout' || s === 'fallback' || s === 'budget_exceeded' || s === 'interrupted') el.statusDot.classList.add('warn');
-  else if (s === 'error' || s === 'model_mismatch') el.statusDot.classList.add('err');
+  const tone = s === 'running'
+    ? 'running'
+    : s === 'ok'
+      ? 'ok'
+      : s === 'timeout' || s === 'fallback' || s === 'budget_exceeded' || s === 'interrupted'
+        ? 'warn'
+        : s === 'error' || s === 'model_mismatch'
+          ? 'err'
+          : '';
+  el.statusDot.className = tone ? `status-dot ${tone}` : 'status-dot';
+  el.taskPill.className = tone ? `task-pill ${tone}` : 'task-pill';
   el.statusDot.setAttribute('aria-label', `任务状态：${stInfo.label}`);
   el.statusDot.title = `当前状态：${stInfo.label}`;
 
+  const roundCount = payload.rounds?.length || st?.round || 0;
+  el.roundBadge.classList.toggle('visible', roundCount > 0);
+  el.roundBadge.textContent = roundCount > 0 ? `r${roundCount}` : '';
+
   const fCount = st?.files_changed?.length || st?.tool_touched_paths?.length || 0;
-  el.filesTabBtn.textContent = fCount > 0 ? `改动 (${fCount})` : '改动';
+  el.filesCountBadge.classList.toggle('visible', fCount > 0);
+  el.filesCountBadge.textContent = fCount > 0 ? String(fCount) : '';
+  el.filesTabBtn.setAttribute('aria-label', fCount > 0 ? `改动 (${fCount})` : '改动');
 
   // Track background task completion/failure unread markers
   const tasks = payload.tasks_summary?.tasks || [];
@@ -1794,6 +1815,7 @@ async function pollOnce(force = false, notify = false): Promise<void> {
     el.bottomGlow.style.width = '0%';
     el.bottomMeta.innerHTML = `<span class="ft-stale">数据可能已过期 · ${escapeHtml(updated)}</span>`;
     el.statusDot.className = 'status-dot warn';
+    el.taskPill.className = 'task-pill warn';
     if (notify) showToast('刷新失败，请重试');
   } finally {
     if (seq === pollSeq) scheduleNextPoll();
@@ -1865,6 +1887,9 @@ el.autoFollowBtn.addEventListener('click', () => {
 });
 
 el.refreshBtn.addEventListener('click', () => {
+  el.refreshBtn.classList.remove('spinning');
+  window.setTimeout(() => el.refreshBtn.classList.add('spinning'), 0);
+  window.setTimeout(() => el.refreshBtn.classList.remove('spinning'), 500);
   void pollOnce(true, true);
 });
 
