@@ -1735,13 +1735,16 @@ function renderBottomTelemetry(payload: MonitorPayload): void {
 
   const row2Parts: string[] = [];
   if (taskU) {
-    const wDim = !(taskU.cacheWrite > 0) ? ' dim' : '';
     row2Parts.push(
       `<span class="ft-tok ft-tok-in" title="任务输入 Token"><span class="ft-tok-dot" aria-hidden="true"></span>↑${fmtCompactNum(taskU.input)}</span>`,
       `<span class="ft-tok ft-tok-out" title="任务输出 Token"><span class="ft-tok-dot" aria-hidden="true"></span>↓${fmtCompactNum(taskU.output)}</span>`,
       `<span class="ft-tok ft-tok-read" title="缓存读取 Token"><span class="ft-tok-dot" aria-hidden="true"></span>R${fmtCompactNum(taskU.cacheRead)}</span>`,
-      `<span class="ft-tok ft-tok-write${wDim}" title="缓存写入 Token"><span class="ft-tok-dot" aria-hidden="true"></span>W${fmtCompactNum(taskU.cacheWrite)}</span>`,
     );
+    if (taskU.cacheWrite > 0) {
+      row2Parts.push(
+        `<span class="ft-tok ft-tok-write" title="缓存写入 Token"><span class="ft-tok-dot" aria-hidden="true"></span>W${fmtCompactNum(taskU.cacheWrite)}</span>`,
+      );
+    }
   }
   if (sid) {
     row2Parts.push(`<span class="ft-sid" title="Session ID: ${escapeHtml(st?.session_id || sid)}">· ${escapeHtml(sid)}</span>`);
@@ -1751,9 +1754,10 @@ function renderBottomTelemetry(payload: MonitorPayload): void {
     `<div class="ft-row-top">${row1Parts.join('')}</div>` +
     (row2Parts.length ? `<div class="ft-row-sub">${row2Parts.join('')}</div>` : '');
 
+  const cacheWriteNote = taskU && !(taskU.cacheWrite > 0) ? '缓存写入：0（上游自动前缀缓存未单独上报写入量，不代表缓存未生效）' : '';
   const taskLine = taskU ? `任务 ${usageLabel(taskU)}` : '';
   const repoFull = payload.repo_usage ? `仓库累计 ${usageLabel(payload.repo_usage)}` : repoCost ? `仓库 ${repoCost}` : '';
-  el.bottomMeta.title = [currentRepo, ctxFull, hitFull, speedTitle, taskLine, repoFull].filter(Boolean).join('\n');
+  el.bottomMeta.title = [currentRepo, ctxFull, hitFull, speedTitle, taskLine, repoFull, cacheWriteNote].filter(Boolean).join('\n');
 }
 
 function renderChrome(payload: MonitorPayload): void {

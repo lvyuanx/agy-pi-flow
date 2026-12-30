@@ -555,6 +555,8 @@ test('Scheme C footer renders 13px dual SVG rings for context and cache hit plus
   assert.match(html, /\$0\.3523/);
   assert.match(html, /\$11\.9211/);
   assert.match(html, /01a2c576/);
+  assert.doesNotMatch(html, /ft-tok-write/);
+  assert.match(api.el.bottomMeta.title, /上游自动前缀缓存未单独上报写入量/);
   assert.equal(api.el.bottomGlow.className, 'bottom-glow-fill ok');
   assert.equal(api.el.bottomGlow.style.width, '8%');
 
@@ -577,6 +579,7 @@ test('Scheme C footer renders 13px dual SVG rings for context and cache hit plus
   assert.match(htmlDone, /缓存 20%/);
   assert.doesNotMatch(htmlDone, /ft-speed-pill live/);
   assert.match(htmlDone, /28\.4tok\/s/);
+  assert.match(htmlDone, /ft-tok-write.*W500/);
   assert.equal(api.el.bottomGlow.className, 'bottom-glow-fill danger');
   assert.equal(api.el.bottomGlow.style.width, '85%');
 });
