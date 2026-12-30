@@ -492,7 +492,7 @@ test('Scheme 2 topbar syncs taskPill status tone, roundBadge, filesCountBadge, a
   assert.equal(api.el.filesCountBadge.textContent, '');
 });
 
-test('Scheme B chat area renders micro-dot tool categories, inline edit diff counts, and eyebrow accent dot', () => {
+test('方案 B 柔和工作台卡片：分区、状态、语义图标、diff 与遥测', () => {
   const {api} = harness();
   api.select('/workspace/agy-pi-flow', 'chat-b');
   api.renderChat({
@@ -502,6 +502,11 @@ test('Scheme B chat area renders micro-dot tool categories, inline edit diff cou
         effort: 'low',
         model_confirmed: true,
         final_markdown: 'Done.',
+        brief_summary: 'Summary',
+        brief_full: 'Full brief '.repeat(20),
+        started_at: '2025-12-30T16:18:00',
+        duration_sec: 38,
+        usage: {input: 12, output: 34, cacheRead: 56, cacheWrite: 78, cost: 0.0312},
         steps: [
           {kind: 'think', id: 't1', text: 'plan', running: false},
           {kind: 'tool', id: 'c1', name: 'read', args_summary: 'a.ts', status: 'ok', duration_ms: 18, running: false},
@@ -514,12 +519,65 @@ test('Scheme B chat area renders micro-dot tool categories, inline edit diff cou
   });
 
   const nodes = all(api.el.viewChat);
-  assert.ok(nodes.some(n => n.className === 'eyebrow-dot'));
+  assert.ok(nodes.some(n => n.className === 'user-meta' && n.textContent.includes('任务简报 ·')));
+  assert.ok(nodes.some(n => n.className === 'user-rbadge' && n.textContent === 'R1'));
+  assert.ok(nodes.some(n => n.className === 'pi-orb' && n.textContent === 'π'));
+  assert.ok(nodes.some(n => n.className === 'pi-name' && n.textContent === 'PI'));
   assert.ok(nodes.some(n => n.className === 'effort-tag' && n.textContent === '· low'));
-  assert.ok(nodes.some(n => n.className === 'step-dot dot-read'));
-  assert.ok(nodes.some(n => n.className === 'step-dot dot-edit'));
-  assert.ok(nodes.some(n => n.className === 'step-dot dot-exec'));
-  assert.ok(nodes.some(n => n.className === 'step-dot dot-live'));
+  const card = nodes.find(n => n.className === 'pi-card');
+  assert.deepEqual(card.children.map(n => n.className), ['pi-card-head', 'drawer-wrap', 'pi-card-body', 'assistant-footer']);
+  assert.ok(card.querySelector('.pi-status-pill').textContent.startsWith('✓ 已核验 · 38'));
+  assert.equal(card.querySelector('.pi-status-pill').title, '模型与思考强度已核验一致');
+  for (const kind of ['think', 'read', 'edit', 'exec', 'live']) {
+    assert.ok(nodes.some(n => n.className === `act-ico ${kind}` && n.innerHTML.includes('<svg')));
+  }
+  assert.equal(card.querySelector('.pi-card-body').querySelector('.prose').innerHTML, '<p>Done.</p>');
+  const briefFoot = nodes.find(n => n.className === 'user-bubble-foot');
+  assert.deepEqual(briefFoot.children.map(n => n.className), ['brief-toggle', 'msg-copy-btn']);
+  const toggle = briefFoot.querySelector('.brief-toggle');
+  toggle.listeners.click();
+  assert.equal(toggle.getAttribute('aria-expanded'), 'true');
+  assert.equal(nodes.find(n => n.className === 'brief-full').style.display, 'block');
+  const metrics = card.querySelector('.telemetry-items').innerHTML;
+  for (const kind of ['in', 'out', 'read', 'write', 'cost']) assert.match(metrics, new RegExp(`stat-${kind}`));
   const editMeta = nodes.find(n => n.className === 'tool-meta' && n.innerHTML.includes('+24'));
   assert.ok(editMeta && editMeta.innerHTML.includes('-8'), 'edit tool header must display inline +added/-deleted diff stats');
+
+  for (const [overrides, tone, label] of [
+    [{running: true, active_tool: {name: 'bash'}}, 'live', '执行 bash…'],
+    [{running: true}, 'live', '思考中…'],
+    [{model_confirmed: false}, 'err', '✗ 漂移'],
+    [{status: 'error'}, 'err', '报错'],
+    [{status: 'timeout'}, 'warn', '超时'],
+    [{status: 'interrupted'}, 'warn', '中断'],
+    [{status: 'fallback'}, 'warn', '限流'],
+    [{status: 'budget_exceeded'}, 'warn', '熔断'],
+    [{head_changed: true}, 'warn', 'HEAD 变更'],
+    [{}, 'ok', '已完成'],
+  ]) {
+    api.renderChat({rounds: [round({...overrides, brief_summary: 'Summary', brief_full: 'Full brief '.repeat(20)})]});
+    const updated = api.el.viewChat.querySelector('.pi-card');
+    assert.equal(updated, card, 'round card remains stable across polling and status changes');
+    assert.equal(updated.classList.contains('live'), Boolean(overrides.running));
+    assert.equal(updated.querySelector('.pi-status-pill').className, `pi-status-pill ${tone}`);
+    assert.ok(updated.querySelector('.pi-status-pill').textContent.includes(label));
+    if (overrides.running) {
+      assert.equal(updated.querySelector('.process-summary').querySelector('.live-pill').textContent, '实时更新');
+      assert.doesNotMatch(updated.querySelector('.process-summary').textContent, /执行 bash|思考中/);
+    }
+    assert.equal(api.el.viewChat.querySelector('.brief-full').style.display, 'block', 'brief expansion survives patches');
+  }
+  for (const [extra, visible] of [[0, false], [40, false], [41, true]]) {
+    api.renderChat({rounds: [round({brief_summary: '短追问', brief_full: '短追问' + '补'.repeat(extra)})]});
+    assert.equal(Boolean(api.el.viewChat.querySelector('.brief-toggle')), visible, `brief threshold: ${extra} additional characters`);
+    assert.equal(Boolean(api.el.viewChat.querySelector('.brief-full')), visible);
+    assert.ok(api.el.viewChat.querySelector('.user-bubble-foot').querySelector('.msg-copy-btn'));
+  }
+  const css = fs.readFileSync(new URL('../ui/src/template.html', import.meta.url), 'utf8');
+  for (const kind of ['in', 'out', 'read', 'write', 'cost']) {
+    assert.match(css, new RegExp(`\\.stat-${kind}\\s*\\{[^}]*color:\\s*var\\(--ft-${kind}\\)`));
+  }
+  assert.match(css, /@keyframes shimmerFlow/);
+  assert.match(css, /@media\s*\(max-width:\s*420px\)/);
+  assert.match(css, /prefers-reduced-motion:\s*reduce/);
 });

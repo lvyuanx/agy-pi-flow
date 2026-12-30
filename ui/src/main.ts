@@ -916,13 +916,24 @@ function renderToolBody(step: StepItem): HTMLElement {
   return body;
 }
 
-function toolDotClass(name: string | undefined, running?: boolean): string {
-  if (running) return 'step-dot dot-live';
+const SVG_READ = '<svg width="12" height="12" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4"><path d="M1.5 8s2.5-4.5 6.5-4.5S14.5 8 14.5 8s-2.5 4.5-6.5 4.5S1.5 8 1.5 8Z"/><circle cx="8" cy="8" r="2"/></svg>';
+const SVG_EDIT = '<svg width="12" height="12" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linejoin="round"><path d="m10.5 2 3.5 3.5-8 8-4 .5.5-4Z M8.5 4l3.5 3.5"/></svg>';
+const SVG_EXEC = '<svg width="12" height="12" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"><path d="m2 4 4 4-4 4m6 0h6"/></svg>';
+
+function toolIconKind(name: string | undefined): string {
   const n = (name || '').toLowerCase();
-  if (n === 'read' || n === 'grep' || n === 'find' || n === 'ls') return 'step-dot dot-read';
-  if (n === 'edit' || n === 'write' || n === 'multi_edit' || n === 'apply_patch' || n === 'notebook_edit') return 'step-dot dot-edit';
-  if (n === 'bash' || n === 'powershell') return 'step-dot dot-exec';
-  return 'step-dot';
+  if (['read', 'grep', 'find', 'ls'].includes(n)) return 'read';
+  if (['edit', 'write', 'multi_edit', 'apply_patch', 'notebook_edit'].includes(n)) return 'edit';
+  if (['bash', 'powershell'].includes(n)) return 'exec';
+  return 'think';
+}
+
+function activityIcon(kind: string, running?: boolean): HTMLElement {
+  const icon = document.createElement('span');
+  icon.className = `act-ico ${running ? 'live' : kind}`;
+  icon.setAttribute('aria-hidden', 'true');
+  icon.innerHTML = kind === 'read' ? SVG_READ : kind === 'edit' ? SVG_EDIT : kind === 'exec' ? SVG_EXEC : SVG_THINK;
+  return icon;
 }
 
 function renderStep(step: StepItem, roundKey: string, idx: number, round = Number(roundKey.match(/::r(\d+)$/)?.[1] || 1)): HTMLElement {
@@ -961,13 +972,12 @@ function renderStep(step: StepItem, roundKey: string, idx: number, round = Numbe
   const sum = document.createElement('summary');
   sum.className = isThinking ? 'thinking-summary' : 'tool-card-head';
   if (isThinking) {
-    const dotCls = step.running ? 'step-dot dot-live' : 'step-dot dot-think';
-    sum.innerHTML = `<span class="${dotCls}" aria-hidden="true"></span><span>${step.running ? '思考中…' : '思考过程'}</span>`;
+    const label = document.createElement('span');
+    label.textContent = step.running ? '思考中…' : '思考过程';
+    sum.append(activityIcon('think', step.running), label);
   } else {
     const left = document.createElement('div'); left.className = 'tool-head-left';
-    const dot = document.createElement('span');
-    dot.className = toolDotClass(step.name, step.running);
-    dot.setAttribute('aria-hidden', 'true');
+    const dot = activityIcon(toolIconKind(step.name), step.running);
     const name = document.createElement('span'); name.className = 'tool-name'; name.textContent = step.name || 'tool';
     const arg = document.createElement('span'); arg.className = 'tool-arg-preview'; arg.textContent = step.tool_meta?.path || step.args_summary || '';
     left.append(dot, name, arg);
@@ -1037,7 +1047,9 @@ function renderChat(payload: MonitorPayload): void {
     const bubble = document.createElement('div');
     bubble.className = 'user-bubble';
     const headRow = document.createElement('div');
-    headRow.className = 'user-bubble-head';
+    headRow.className = 'user-bubble-body';
+    const bubbleFoot = document.createElement('div');
+    bubbleFoot.className = 'user-bubble-foot';
     const bTitle = document.createElement('div');
     bTitle.className = 'user-bubble-title';
     bTitle.textContent = r.brief_title || `Round ${r.round}`;
@@ -1058,7 +1070,7 @@ function renderChat(payload: MonitorPayload): void {
         showToast('剪贴板不可用');
       }
     });
-    headRow.append(bTitle, bCopy);
+    headRow.appendChild(bTitle);
     bubble.appendChild(headRow);
 
     if (r.brief_summary && r.brief_summary !== r.brief_title) {
@@ -1066,7 +1078,7 @@ function renderChat(payload: MonitorPayload): void {
       bSub.className = 'user-bubble-sub';
       bSub.innerHTML = renderMarkdown(r.brief_summary, `${roundKey}::brief-sub`);
       wireProseInteractions(bSub);
-      bubble.appendChild(bSub);
+      headRow.appendChild(bSub);
     }
 
     if (r.brief_full && r.brief_full.length > (r.brief_summary?.length || 0) + 40) {
@@ -1080,6 +1092,7 @@ function renderChat(payload: MonitorPayload): void {
       fullDiv.style.display = isExp ? 'block' : 'none';
       fullDiv.innerHTML = renderMarkdown(r.brief_full, `${roundKey}::brief-full`);
       wireProseInteractions(fullDiv);
+      toggle.setAttribute('aria-expanded', String(isExp));
       toggle.addEventListener('click', () => {
         if (expandedBriefRounds.has(roundKey)) {
           expandedBriefRounds.delete(roundKey);
@@ -1090,19 +1103,63 @@ function renderChat(payload: MonitorPayload): void {
           fullDiv.style.display = 'block';
           toggle.textContent = '收起完整简报 ▴';
         }
+        toggle.setAttribute('aria-expanded', String(expandedBriefRounds.has(roundKey)));
       });
-      bubble.append(toggle, fullDiv);
+      bubble.appendChild(fullDiv);
+      bubbleFoot.appendChild(toggle);
     }
 
-    userWrap.appendChild(bubble);
+    bubbleFoot.appendChild(bCopy);
+    bubble.appendChild(bubbleFoot);
+    const userMeta = document.createElement('div');
+    userMeta.className = 'user-meta';
+    const badge = document.createElement('span');
+    badge.className = 'user-rbadge';
+    badge.textContent = `R${r.round}`;
+    const ts = document.createElement('span');
     const tsStart = fmtCnTime(r.started_at);
-    if (tsStart) {
-      const ts = document.createElement('div');
-      ts.className = 'ts-label';
-      ts.textContent = tsStart;
-      userWrap.appendChild(ts);
-    }
+    ts.textContent = tsStart ? `任务简报 · ${tsStart}` : '任务简报';
+    userMeta.append(badge, ts);
+    userWrap.append(userMeta, bubble);
     block.appendChild(userWrap);
+
+    const card = keyed(document.createElement('div'), 'assistant');
+    card.className = `pi-card${r.running ? ' live' : ''}`;
+    const elapsedSec = r.running && typeof r.started_epoch === 'number'
+      ? Math.max(0, Date.now() / 1000 - r.started_epoch) : r.duration_sec;
+    const cardHead = keyed(document.createElement('div'), 'model');
+    cardHead.className = 'pi-card-head';
+    const identity = document.createElement('div');
+    identity.className = 'pi-head-l';
+    const orb = document.createElement('span');
+    orb.className = 'pi-orb'; orb.textContent = 'π'; orb.setAttribute('aria-hidden', 'true');
+    const model = document.createElement('span');
+    model.className = 'pi-name'; model.textContent = r.model_display || 'PI AGENT';
+    identity.append(orb, model);
+    if (r.effort) {
+      const effort = document.createElement('span');
+      effort.className = 'effort-tag'; effort.textContent = `· ${r.effort}`;
+      identity.appendChild(effort);
+    }
+    const status = document.createElement('span');
+    let tone = 'ok';
+    if (r.running) {
+      tone = 'live';
+      const dot = document.createElement('span'); dot.className = 'status-dot running'; dot.setAttribute('aria-hidden', 'true');
+      status.append(dot, document.createTextNode(r.active_tool?.name ? `执行 ${r.active_tool.name}…` : '思考中…'));
+    } else if (r.model_confirmed === false) {
+      tone = 'err'; status.textContent = '✗ 漂移';
+    } else if (r.status !== 'ok' || r.error_message || r.head_changed) {
+      tone = ['error', 'model_mismatch'].includes(r.status) || r.error_message ? 'err' : 'warn';
+      const label = r.error_message && r.status === 'ok' ? '报错' : r.head_changed && r.status === 'ok' ? 'HEAD 变更' : formatTaskStatus(r.status).label;
+      status.textContent = `${label} · ${fmtSec(elapsedSec)}`;
+    } else {
+      status.textContent = `${r.model_confirmed === true ? '✓ 已核验' : '已完成'} · ${fmtSec(elapsedSec)}`;
+      if (r.model_confirmed === true) status.title = '模型与思考强度已核验一致';
+    }
+    status.className = `pi-status-pill ${tone}`;
+    cardHead.append(identity, status);
+    card.appendChild(cardHead);
 
     // 2. Pi Web Collapsible Process Summary Line (> N 条消息 · M 次工具调用 · 耗时 Xs · $0.XXXX)
     const hasSteps = (r.steps && r.steps.length > 0) || r.running || r.tool_calls_count > 0;
@@ -1124,9 +1181,6 @@ function renderChat(payload: MonitorPayload): void {
 
       const sum = document.createElement('summary');
       sum.className = 'process-summary';
-      const elapsedSec = r.running && typeof r.started_epoch === 'number'
-        ? Math.max(0, Date.now() / 1000 - r.started_epoch)
-        : r.duration_sec;
       const msgCount = Math.max(0, r.messages_count || 0);
       const costStr = `$${(r.usage?.cost || 0).toFixed(4)}`;
 
@@ -1140,7 +1194,7 @@ function renderChat(payload: MonitorPayload): void {
       if (r.running) {
         const pill = document.createElement('span');
         pill.className = 'live-pill';
-        pill.textContent = r.active_tool?.name ? `执行 ${r.active_tool.name}…` : '思考中…';
+        pill.textContent = '实时更新';
         sum.appendChild(pill);
       }
       det.appendChild(sum);
@@ -1163,36 +1217,15 @@ function renderChat(payload: MonitorPayload): void {
         r.steps.forEach((st, idx) => stepsWrap.appendChild(renderStep(st, roundKey, idx + (r.steps_omitted || 0), r.round)));
       }
       det.appendChild(stepsWrap);
-      block.appendChild(det);
+      const drawer = keyed(document.createElement('div'), 'drawer');
+      drawer.className = 'drawer-wrap';
+      drawer.appendChild(det);
+      card.appendChild(drawer);
     }
 
-    // 3. Model Eyebrow (micro accent dot + GPT 6 ASTRA · low ✓)
-    const eyebrow = document.createElement('div');
-    eyebrow.className = 'assistant-eyebrow';
-    eyebrow.dataset.patchKey = 'model';
-    const eyeDot = document.createElement('span');
-    eyeDot.className = 'eyebrow-dot';
-    eyeDot.setAttribute('aria-hidden', 'true');
-    eyebrow.append(eyeDot, document.createTextNode(r.model_display || 'PI AGENT'));
-    if (r.effort) {
-      const ef = document.createElement('span');
-      ef.className = 'effort-tag';
-      ef.textContent = `· ${r.effort}`;
-      eyebrow.appendChild(ef);
-    }
-    if (r.model_confirmed === true) {
-      const ok = document.createElement('span');
-      ok.className = 'confirm-ok';
-      ok.textContent = '✓';
-      ok.title = '模型与思考强度已核验一致';
-      eyebrow.appendChild(ok);
-    } else if (r.model_confirmed === false) {
-      const er = document.createElement('span');
-      er.className = 'confirm-err';
-      er.textContent = '✗ 漂移';
-      eyebrow.appendChild(er);
-    }
-    block.appendChild(eyebrow);
+    const cardBody = keyed(document.createElement('div'), 'body');
+    cardBody.className = 'pi-card-body';
+    card.appendChild(cardBody);
 
     // 4. Assistant Final / Streaming Markdown Reply
     const reply = r.running && r.streaming_markdown ? r.streaming_markdown : r.final_markdown;
@@ -1202,14 +1235,14 @@ function renderChat(payload: MonitorPayload): void {
       prose.dataset.patchKey = 'reply';
       prose.innerHTML = renderMarkdown(reply, `${roundKey}::reply`);
       wireProseInteractions(prose);
-      block.appendChild(prose);
+      cardBody.appendChild(prose);
     } else if (r.running) {
       const typing = document.createElement('div');
       typing.className = 'typing-row';
       typing.dataset.patchKey = 'typing';
       const label = r.active_tool?.name ? `Pi 正在执行 ${r.active_tool.name}…` : 'Pi 正在思考与执行中…';
       typing.innerHTML = `<span class="status-dot running"></span><span>${escapeHtml(label)}</span>`;
-      block.appendChild(typing);
+      cardBody.appendChild(typing);
     }
 
     if (r.error_message) {
@@ -1217,7 +1250,7 @@ function renderChat(payload: MonitorPayload): void {
       errBox.className = 'inline-alert err';
       errBox.dataset.patchKey = 'error';
       errBox.textContent = `${r.status.toUpperCase()}：${r.error_message}`;
-      block.appendChild(errBox);
+      cardBody.appendChild(errBox);
     }
 
     if (r.head_changed) {
@@ -1225,7 +1258,7 @@ function renderChat(payload: MonitorPayload): void {
       warnBox.className = 'inline-alert warn';
       warnBox.dataset.patchKey = 'head-warning';
       warnBox.textContent = `⚠ 检测到新增 Git Commit：${(r.commits_created || []).join(' · ')}`;
-      block.appendChild(warnBox);
+      cardBody.appendChild(warnBox);
     }
 
     // 4b. Pi Web TurnWrittenFiles inline split chips (click to open in side pane, right icon copies path)
@@ -1264,7 +1297,7 @@ function renderChat(payload: MonitorPayload): void {
         chip.append(openBtn, cpBtn);
         bar.appendChild(chip);
       }
-      block.appendChild(bar);
+      cardBody.appendChild(bar);
     }
 
     // 5. Pi Web Bottom Telemetry Row with crisp 9px SVG arrows
@@ -1276,11 +1309,11 @@ function renderChat(payload: MonitorPayload): void {
     items.className = 'telemetry-items';
     const u = r.usage || {input: 0, output: 0, cacheRead: 0, cacheWrite: 0, cost: 0};
     items.innerHTML =
-      `<span class="stat-part">${SVG_UP}<span>${fmtCompactNum(u.input)}</span></span>` +
-      `<span class="stat-part">${SVG_DOWN}<span>${fmtCompactNum(u.output)}</span></span>` +
-      `<span class="stat-part">R${fmtCompactNum(u.cacheRead)}</span>` +
-      (u.cacheWrite > 0 ? `<span class="stat-part">W${fmtCompactNum(u.cacheWrite)}</span>` : '') +
-      `<span class="stat-part">$${(u.cost || 0).toFixed(4)}</span>`;
+      `<span class="stat-part stat-in">${SVG_UP}<span>${fmtCompactNum(u.input)}</span></span>` +
+      `<span class="stat-part stat-out">${SVG_DOWN}<span>${fmtCompactNum(u.output)}</span></span>` +
+      `<span class="stat-part stat-read">R${fmtCompactNum(u.cacheRead)}</span>` +
+      (u.cacheWrite > 0 ? `<span class="stat-part stat-write">W${fmtCompactNum(u.cacheWrite)}</span>` : '') +
+      `<span class="stat-part stat-cost">$${(u.cost || 0).toFixed(4)}</span>`;
     const footRight = document.createElement('div');
     footRight.className = 'footer-right';
     if (reply) {
@@ -1307,7 +1340,8 @@ function renderChat(payload: MonitorPayload): void {
     tsEnd.textContent = r.running ? '运行中…' : fmtCnTime(r.finished_at || r.started_at);
     footRight.appendChild(tsEnd);
     foot.append(items, footRight);
-    block.appendChild(foot);
+    card.appendChild(foot);
+    block.appendChild(card);
 
     nextChat.appendChild(block);
   }
