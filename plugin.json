@@ -1,7 +1,7 @@
 {
   "name": "agy-pi-flow",
   "displayName": "Agy Pi Flow",
-  "version": "1.6.0",
+  "version": "1.6.1",
   "repository": "https://github.com/lvyuanx/agy-pi-flow",
   "description": "Antigravity × Pi CLI orchestration workflow (/pi-exec) with a native Pi Web-style side-pane task board, zero-LLM-token live polling, and one-click GitHub Release updates.",
   "suggestedPrompts": [
