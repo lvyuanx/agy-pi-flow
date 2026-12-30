@@ -134,7 +134,35 @@ interface MonitorPayload {
   };
 }
 
-const app = new App({name: 'agy-pi-flow', version: '1.2.0'}, {});
+interface UpdateCheckResult {
+  ok: boolean;
+  cached?: boolean;
+  no_releases?: boolean;
+  current_version?: string;
+  latest_version?: string | null;
+  has_update?: boolean;
+  restart_required?: boolean;
+  installed_version?: string | null;
+  is_git_checkout?: boolean;
+  release_url?: string;
+  release_notes?: string;
+  error?: string;
+}
+
+interface UpdateInstallResult {
+  ok: boolean;
+  already_latest?: boolean;
+  previous_version?: string;
+  installed_version?: string;
+  sha256_verified?: boolean;
+  restart_required?: boolean;
+  rolled_back?: boolean;
+  release_url?: string;
+  message?: string;
+  error?: string;
+}
+
+const app = new App({name: 'agy-pi-flow', version: '1.3.0'}, {});
 
 const el = {
   statusDot: document.getElementById('statusDot')!,
@@ -144,6 +172,11 @@ const el = {
   searchToggleBtn: document.getElementById('searchToggleBtn') as HTMLButtonElement,
   autoFollowBtn: document.getElementById('autoFollowBtn') as HTMLButtonElement,
   refreshBtn: document.getElementById('refreshBtn') as HTMLButtonElement,
+  updateBanner: document.getElementById('updateBanner')!,
+  updateBannerText: document.getElementById('updateBannerText')!,
+  updateNotesBtn: document.getElementById('updateNotesBtn') as HTMLButtonElement,
+  updateApplyBtn: document.getElementById('updateApplyBtn') as HTMLButtonElement,
+  updateDismissBtn: document.getElementById('updateDismissBtn') as HTMLButtonElement,
   searchBar: document.getElementById('searchBar')!,
   searchInput: document.getElementById('searchInput') as HTMLInputElement,
   searchCount: document.getElementById('searchCount')!,
@@ -156,6 +189,7 @@ const el = {
   viewFiles: document.getElementById('viewFiles')!,
   scrollBottomBtn: document.getElementById('scrollBottomBtn') as HTMLButtonElement,
   bottomMeta: document.getElementById('bottomMeta')!,
+  versionBtn: document.getElementById('versionBtn') as HTMLButtonElement,
   cleanBtn: document.getElementById('cleanBtn') as HTMLButtonElement,
   sendBtn: document.getElementById('sendBtn') as HTMLButtonElement,
   toast: document.getElementById('toast')!,
@@ -194,6 +228,10 @@ let searchQuery = '';
 let searchHits: HTMLElement[] = [];
 let searchIndex = -1;
 const CODE_COLLAPSE_THRESHOLD = 24;
+let updateInfo: UpdateCheckResult | null = null;
+let updateInstalling = false;
+let dismissedUpdateVersion: string | null = null;
+let updateErrorText: string | null = null;
 
 function taskKey(repo: string | null = currentRepo, slug: string | null = currentSlug): string {
   return `${repo || ''}::${slug || 'default'}`;
@@ -1738,6 +1776,142 @@ el.scrollBottomBtn.addEventListener('click', () => {
   updateScrollButton();
 });
 
+function renderUpdateBanner(): void {
+  const info = updateInfo;
+  const curVer = info?.current_version || '1.3.0';
+  el.versionBtn.textContent = info?.has_update ? `v${curVer} ↑` : `v${curVer}`;
+  el.versionBtn.classList.toggle('has-update', Boolean(info?.has_update));
+
+  el.updateBanner.className = 'update-banner';
+  el.updateNotesBtn.style.display = 'none';
+  el.updateApplyBtn.style.display = 'none';
+  el.updateApplyBtn.disabled = false;
+
+  if (!info) return;
+
+  if (updateErrorText) {
+    el.updateBanner.classList.add('visible', 'err');
+    el.updateBannerText.textContent = updateErrorText;
+    if (info.release_url) {
+      el.updateNotesBtn.style.display = 'inline-flex';
+      el.updateNotesBtn.textContent = 'Release';
+    }
+    if (info.has_update && !info.is_git_checkout) {
+      el.updateApplyBtn.style.display = 'inline-flex';
+      el.updateApplyBtn.textContent = '重试更新';
+    }
+    return;
+  }
+
+  if (info.restart_required && info.installed_version) {
+    el.updateBanner.classList.add('visible', 'done');
+    el.updateBannerText.textContent = `已更新至 v${info.installed_version}，请重载插件或重启 Antigravity 生效`;
+    if (info.release_url) {
+      el.updateNotesBtn.style.display = 'inline-flex';
+      el.updateNotesBtn.textContent = 'Release';
+    }
+    return;
+  }
+
+  if (info.has_update && info.latest_version && dismissedUpdateVersion !== info.latest_version) {
+    el.updateBanner.classList.add('visible');
+    el.updateBannerText.textContent = info.is_git_checkout
+      ? `发现新版本 v${info.latest_version}（当前 v${curVer}，开发仓库请 git pull && ./install.sh）`
+      : `发现新版本 v${info.latest_version}（当前 v${curVer}）`;
+    if (info.release_url) {
+      el.updateNotesBtn.style.display = 'inline-flex';
+      el.updateNotesBtn.textContent = '说明';
+    }
+    if (!info.is_git_checkout) {
+      el.updateApplyBtn.style.display = 'inline-flex';
+      el.updateApplyBtn.disabled = updateInstalling;
+      el.updateApplyBtn.textContent = updateInstalling ? '正在更新…' : '一键更新';
+    }
+  }
+}
+
+async function checkPluginUpdate(force = false): Promise<UpdateCheckResult | null> {
+  try {
+    const res = await app.callServerTool({
+      name: 'check_plugin_update',
+      arguments: {force},
+    });
+    const data = res?.structuredContent as UpdateCheckResult | undefined;
+    if (!data) throw new Error('无版本信息返回');
+    updateInfo = data;
+    updateErrorText = null;
+    if (force) dismissedUpdateVersion = null;
+    renderUpdateBanner();
+    if (force) {
+      if (!data.ok) showToast(`检查更新失败：${data.error || '网络异常'}`);
+      else if (data.restart_required && data.installed_version) showToast(`已更新至 v${data.installed_version}，请重启 Antigravity 生效`);
+      else if (data.has_update && data.latest_version) showToast(`发现新版本 v${data.latest_version}`);
+      else showToast(`当前已是最新版本 v${data.current_version || '1.3.0'}`);
+    }
+    return data;
+  } catch {
+    if (force) showToast('检查更新失败，请稍后重试');
+    return null;
+  }
+}
+
+async function installPluginUpdate(): Promise<UpdateInstallResult | null> {
+  if (updateInstalling || !updateInfo?.latest_version) return null;
+  updateInstalling = true;
+  updateErrorText = null;
+  renderUpdateBanner();
+  try {
+    const res = await app.callServerTool({
+      name: 'install_plugin_update',
+      arguments: {version: updateInfo.latest_version},
+    });
+    const data = res?.structuredContent as UpdateInstallResult | undefined;
+    if (!data || !data.ok) {
+      const rollbackNote = data?.rolled_back ? '（已自动回滚原版本）' : '';
+      updateErrorText = `${data?.error || '更新失败'}${rollbackNote}`;
+      showToast('更新失败');
+      return data || null;
+    }
+    updateInfo = {
+      ...updateInfo,
+      has_update: false,
+      restart_required: Boolean(data.restart_required ?? true),
+      installed_version: data.installed_version || updateInfo.latest_version,
+    };
+    showToast(data.message || `已更新至 v${updateInfo.installed_version}`);
+    return data;
+  } catch {
+    updateErrorText = '更新请求异常，请稍后重试或前往 Release 手动更新';
+    showToast('更新失败');
+    return null;
+  } finally {
+    updateInstalling = false;
+    renderUpdateBanner();
+  }
+}
+
+el.versionBtn.addEventListener('click', () => {
+  void checkPluginUpdate(true);
+});
+
+el.updateApplyBtn.addEventListener('click', () => {
+  void installPluginUpdate();
+});
+
+el.updateNotesBtn.addEventListener('click', () => {
+  const url = sanitizeHref(updateInfo?.release_url || '');
+  if (url && /^https?:/i.test(url)) void app.openLink({url});
+});
+
+el.updateDismissBtn.addEventListener('click', () => {
+  if (updateErrorText) {
+    updateErrorText = null;
+  } else if (updateInfo?.latest_version) {
+    dismissedUpdateVersion = updateInfo.latest_version;
+  }
+  renderUpdateBanner();
+});
+
 el.cleanBtn.addEventListener('click', async () => {
   if (!currentRepo) return;
   try {
@@ -1810,6 +1984,7 @@ async function init(): Promise<void> {
   } else {
     scheduleNextPoll();
   }
+  void checkPluginUpdate(false);
 }
 
 void init();

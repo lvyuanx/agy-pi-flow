@@ -20,9 +20,14 @@ from pathlib import Path
 from typing import Any
 
 PLUGIN_ROOT = Path(__file__).resolve().parent
+if str(PLUGIN_ROOT) not in sys.path:
+    sys.path.insert(0, str(PLUGIN_ROOT))
+import updater  # noqa: E402
+
 APP_URI = "ui://agy-pi-flow/board.html"
 APP_MIME = "text/html;profile=mcp-app"
 DEFAULT_HTML_PATH = PLUGIN_ROOT / "ui" / "dist" / "board.html"
+PLUGIN_VERSION = updater.get_current_version(PLUGIN_ROOT)
 MAX_BRIEF_CHARS = 24000
 MAX_TOOL_OUTPUT_CHARS = 1600
 MAX_TOOL_ARGS_CHARS = 1200
@@ -1111,6 +1116,27 @@ def tool_clean_pi_logs(args: dict[str, Any]) -> dict[str, Any]:
     }
 
 
+def tool_check_plugin_update(args: dict[str, Any]) -> dict[str, Any]:
+    force = bool(args.get("force", False))
+    res = updater.check_for_updates(PLUGIN_ROOT, force=force)
+    if res.get("has_update"):
+        txt = f"Update available: v{res.get('latest_version')} (current v{res.get('current_version')})"
+    elif res.get("restart_required"):
+        txt = f"Updated to v{res.get('installed_version')} (restart required)"
+    elif res.get("ok"):
+        txt = f"Up to date: v{res.get('current_version')}"
+    else:
+        txt = f"Update check failed: {res.get('error') or 'unknown error'}"
+    return {"content": [{"type": "text", "text": txt}], "structuredContent": res}
+
+
+def tool_install_plugin_update(args: dict[str, Any]) -> dict[str, Any]:
+    target = args.get("version") if isinstance(args.get("version"), str) and args.get("version").strip() else None
+    res = updater.apply_update(PLUGIN_ROOT, target_version=target)
+    txt = str(res.get("message") or res.get("error") or ("Updated" if res.get("ok") else "Update failed"))
+    return {"content": [{"type": "text", "text": txt}], "structuredContent": res}
+
+
 TOOLS_SPEC: list[dict[str, Any]] = [
     {
         "name": "open_pi_board",
@@ -1180,6 +1206,30 @@ TOOLS_SPEC: list[dict[str, Any]] = [
         },
         "_meta": {"ui": {"visibility": ["app"]}},
     },
+    {
+        "name": "check_plugin_update",
+        "title": "Check Plugin Update",
+        "description": "App-only GitHub Release update checker (cached for 30m unless force=true).",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "force": {"type": "boolean"},
+            },
+        },
+        "_meta": {"ui": {"visibility": ["app"]}},
+    },
+    {
+        "name": "install_plugin_update",
+        "title": "Install Plugin Update",
+        "description": "App-only one-click GitHub Release updater with SHA256 verification and automatic rollback.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "version": {"type": "string"},
+            },
+        },
+        "_meta": {"ui": {"visibility": ["app"]}},
+    },
 ]
 
 TOOL_HANDLERS = {
@@ -1188,6 +1238,8 @@ TOOL_HANDLERS = {
     "list_pi_tasks": tool_list_pi_tasks,
     "get_tool_detail": tool_get_tool_detail,
     "clean_pi_logs": tool_clean_pi_logs,
+    "check_plugin_update": tool_check_plugin_update,
+    "install_plugin_update": tool_install_plugin_update,
 }
 
 
@@ -1227,7 +1279,7 @@ def handle_request(req: dict[str, Any]) -> None:
             {
                 "protocolVersion": proto,
                 "capabilities": {"tools": {}, "resources": {}},
-                "serverInfo": {"name": "agy-pi-flow", "version": "1.2.0"},
+                "serverInfo": {"name": "agy-pi-flow", "version": PLUGIN_VERSION},
             },
         )
         return

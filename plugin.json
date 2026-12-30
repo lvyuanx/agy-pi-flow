@@ -1,8 +1,9 @@
 {
   "name": "agy-pi-flow",
   "displayName": "Agy Pi Flow",
-  "version": "1.2.0",
-  "description": "Antigravity × Pi CLI orchestration workflow (/pi-exec) with a native Pi Web-style side-pane task board and zero-LLM-token live polling.",
+  "version": "1.3.0",
+  "repository": "https://github.com/lvyuanx/agy-pi-flow",
+  "description": "Antigravity × Pi CLI orchestration workflow (/pi-exec) with a native Pi Web-style side-pane task board, zero-LLM-token live polling, and one-click GitHub Release updates.",
   "suggestedPrompts": [
     "/pi-exec 帮我检查当前仓库的测试状态并修复失败用例",
     "打开 Agy Pi Flow 任务看板查看当前或最近的 Pi 执行进度",

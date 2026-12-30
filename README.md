@@ -18,6 +18,7 @@
 - **零 LLM Token 实时轮询**：后端为纯 Python 标准库 stdio MCP Server，前端轮询工具全部声明 `visibility: ["app"]`（模型不可见），**看板刷新本身不消耗任何 LLM Token**。
 - **派发即自动弹出**：`/pi-exec` 派发任务后自动调用 `open_pi_board` 打开或刷新侧边栏任务看板；回复下方附带改动文件胶囊，点击直接通过 `toggle-aux-pane` 在侧边栏打开源码。
 - **跨仓库多任务管理**：支持自动跟随最近任务，或随时切换当前仓库历史 `slug`、查看改动文件列表、一键清理超过 7 天的 `.jsonl` 原始日志。
+- **GitHub Release 自动检测与一键更新**：侧边栏启动时静默检查最新 GitHub Release（30 分钟缓存 + API 限流自动回退 `releases.atom`），发现新版本顶部弹出提示栏，支持点击**一键更新**（严格域名白名单 + SHA256 校验 + 防 Zip Slip + 失败自动回滚，零 LLM Token 消耗）；底部版本号按钮也支持随时手动检查更新。
 
 ---
 
@@ -95,7 +96,10 @@ pi-exec clean --dry-run   # 预览可清理的旧 .jsonl 日志
 plugin.json                                 Antigravity 插件清单（同时声明技能与 MCP）
 mcp_config.json                             stdio 启动 ${PLUGIN_ROOT}/server.py
 server.py                                   MCP App 服务端（结构化 JSONL 解析 + 缓存）
+updater.py                                  GitHub Release 版本检测与 SHA256 原子一键更新器
 install.sh                                  一键安装脚本（插件 + pi-exec 软链 + 可选重建）
+scripts/build_release.py                    打包 GitHub Release 产物（.zip + .zip.sha256）
+.github/workflows/release.yml               推送 v* tag 自动测试、构建并发布 GitHub Release
 skills/pi-exec/
 ├── SKILL.md                                /pi-exec 闭环工作流指令
 ├── scripts/pi_exec.py                      纯 Python 标准库 Pi CLI 编排执行器
@@ -113,6 +117,15 @@ cd ui
 npm ci
 npm run build
 ```
+
+### 发布新版本（触发客户端一键更新）
+1. 同步更新 `plugin.json`（及 `ui/package.json`）中的 `version`（如 `1.3.1`），重建 `ui/dist/board.html` 并提交到 `main`。
+2. 推送对应版本标签即可由 GitHub Actions 自动测试、打包 `agy-pi-flow-v1.3.1.zip` + `.sha256` 并发布 Release：
+```bash
+git tag v1.3.1
+git push origin v1.3.1
+```
+已安装用户打开侧边栏看板后，会自动检测到新版本并可点击**一键更新**完成升级。
 
 ## 验证与排错
 

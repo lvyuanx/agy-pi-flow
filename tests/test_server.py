@@ -385,8 +385,11 @@ class MCPStdioTests(unittest.TestCase):
         self.assertTrue(all("error" not in reply for reply in replies))
         self.assertEqual(replies[0]["result"]["serverInfo"]["name"], "agy-pi-flow")
         tools = replies[1]["result"]["tools"]
-        self.assertEqual(len(tools), 5)
-        self.assertEqual({tool["name"] for tool in tools if tool.get("_meta", {}).get("ui", {}).get("visibility") == ["app"]}, {"poll_pi_progress", "list_pi_tasks", "clean_pi_logs", "get_tool_detail"})
+        self.assertEqual(len(tools), 7)
+        self.assertEqual(
+            {tool["name"] for tool in tools if tool.get("_meta", {}).get("ui", {}).get("visibility") == ["app"]},
+            {"poll_pi_progress", "list_pi_tasks", "clean_pi_logs", "get_tool_detail", "check_plugin_update", "install_plugin_update"},
+        )
         resource = replies[2]["result"]["contents"][0]
         self.assertEqual(resource["uri"], server.APP_URI)
         self.assertEqual(resource["text"], (ROOT / "ui/dist/board.html").read_text(encoding="utf-8"))

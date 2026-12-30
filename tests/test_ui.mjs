@@ -105,10 +105,10 @@ function harness() {
   let timer = 0;
   const context = vm.createContext({App, document, URL, console, Date, HTMLElement: Element, HTMLDetailsElement: Element, HTMLInputElement: Element, HTMLTextAreaElement: Element, Node: {ELEMENT_NODE: 1, TEXT_NODE: 3}, navigator: {clipboard: {writeText: async () => {}}},
     window: {getSelection: document.getSelection, requestAnimationFrame: fn => fn(), setTimeout(fn) {timers.set(++timer, fn); return timer;}, clearTimeout(id) {timers.delete(id);}}});
-  vm.runInContext(js + `\nglobalThis.api = {renderMarkdown, renderInlineMarkdown, highlightCodeLine, sanitizeHref, parseFileLinkTarget, encodeFileUri, renderStep, renderChat, renderChrome, renderRoundNav, wireProseInteractions, pollOnce, applySearchHighlights, openSearch, closeSearch, stepSearch, app, el,
+  vm.runInContext(js + `\nglobalThis.api = {renderMarkdown, renderInlineMarkdown, highlightCodeLine, sanitizeHref, parseFileLinkTarget, encodeFileUri, renderStep, renderChat, renderChrome, renderRoundNav, wireProseInteractions, pollOnce, applySearchHighlights, openSearch, closeSearch, stepSearch, checkPluginUpdate, installPluginUpdate, renderUpdateBanner, app, el,
     select(repo, slug, follow = false) {currentRepo = repo; currentSlug = slug; autoFollow = follow;},
     setSearch(q) {searchQuery = q; el.searchInput.value = q;},
-    state() {return {currentRepo, currentSlug, currentPayload, pollSeq, lastSuccessAt, searchOpen, searchQuery, searchHits, searchIndex, unreadTasks: [...unreadTasks]};}};`, context);
+    state() {return {currentRepo, currentSlug, currentPayload, pollSeq, lastSuccessAt, searchOpen, searchQuery, searchHits, searchIndex, unreadTasks: [...unreadTasks], updateInfo};}};`, context);
   return {api: context.api, context, requests, links, elements, timers};
 }
 const round = overrides => ({round: 1, status: 'ok', running: false, brief_title: 'Task', brief_summary: '', brief_full: '', model_display: 'PI', steps: [], messages_count: 0,
@@ -365,4 +365,41 @@ test('Batch 2 UI renders thinking block, edit diff, omitted steps, written_files
   api.stepSearch(1);
   api.closeSearch();
   assert.equal(api.state().searchHits.length, 0);
+});
+
+test('GitHub Release update banner displays available update, handles one-click install and restart prompt, and surfaces rollback errors', async () => {
+  const {api, requests} = harness();
+  const checkPromise = api.checkPluginUpdate(false);
+  assert.equal(requests.at(-1).args.name, 'check_plugin_update');
+  requests.at(-1).resolve({
+    structuredContent: {
+      ok: true,
+      current_version: '1.3.0',
+      latest_version: '1.4.0',
+      has_update: true,
+      release_url: 'https://github.com/lvyuanx/agy-pi-flow/releases/tag/v1.4.0',
+    },
+  });
+  await checkPromise;
+  assert.ok(api.el.updateBanner.classList.contains('visible'));
+  assert.match(api.el.updateBannerText.textContent, /发现新版本 v1\.4\.0/);
+  assert.equal(api.el.versionBtn.textContent, 'v1.3.0 ↑');
+  assert.equal(api.el.updateApplyBtn.textContent, '一键更新');
+
+  // Failed install shows rollback error and allows retry
+  const failInstall = api.installPluginUpdate();
+  assert.equal(requests.at(-1).args.name, 'install_plugin_update');
+  requests.at(-1).resolve({structuredContent: {ok: false, error: 'SHA256 校验失败', rolled_back: true}});
+  await failInstall;
+  assert.ok(api.el.updateBanner.classList.contains('err'));
+  assert.match(api.el.updateBannerText.textContent, /SHA256 校验失败.*已自动回滚/);
+
+  // Retry succeeds -> shows green restart-required banner
+  const okInstall = api.installPluginUpdate();
+  requests.at(-1).resolve({
+    structuredContent: {ok: true, installed_version: '1.4.0', restart_required: true, message: '已更新至 v1.4.0'},
+  });
+  await okInstall;
+  assert.ok(api.el.updateBanner.classList.contains('done'));
+  assert.match(api.el.updateBannerText.textContent, /已更新至 v1\.4\.0.*重启 Antigravity 生效/);
 });

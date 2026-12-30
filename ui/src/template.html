@@ -757,6 +757,40 @@
     }
     .unread-badge.visible { display: inline-flex; }
 
+    /* GitHub Release update banner */
+    .update-banner {
+      flex-shrink: 0;
+      display: none;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      padding: 6px 12px;
+      border-bottom: 1px solid var(--border-soft);
+      background: var(--accent-bg);
+      color: var(--text);
+      font-size: 12px;
+      flex-wrap: wrap;
+    }
+    .update-banner.visible { display: flex; }
+    .update-banner.done { background: var(--success-bg); color: var(--success); }
+    .update-banner.err { background: var(--danger-bg); color: var(--danger); }
+    .update-banner-text { min-width: 0; flex: 1; line-height: 1.4; }
+    .update-banner-actions { display: inline-flex; align-items: center; gap: 6px; flex-shrink: 0; }
+    .update-primary-btn {
+      border: 1px solid var(--accent);
+      background: var(--accent);
+      color: var(--bg);
+      border-radius: 6px;
+      padding: 2px 9px;
+      font-size: 11.5px;
+      font-weight: 600;
+      cursor: pointer;
+    }
+    .update-primary-btn:hover:not(:disabled) { opacity: 0.9; }
+    .update-primary-btn:disabled { opacity: 0.6; cursor: default; }
+    .version-btn { font-family: var(--font-mono); font-size: 11px; }
+    .version-btn.has-update { border-color: var(--accent); color: var(--accent); background: var(--accent-bg); }
+
     /* Exact Pi Web TurnWrittenFiles chips (TurnWrittenFiles.tsx) */
     .written-files-bar {
       display: flex;
@@ -1044,6 +1078,15 @@
       </div>
     </div>
 
+    <div id="updateBanner" class="update-banner" role="status" aria-live="polite">
+      <span id="updateBannerText" class="update-banner-text"></span>
+      <div class="update-banner-actions">
+        <button id="updateNotesBtn" type="button" class="icon-btn" style="display:none" aria-label="查看更新说明">说明</button>
+        <button id="updateApplyBtn" type="button" class="update-primary-btn" style="display:none" aria-label="一键更新插件">一键更新</button>
+        <button id="updateDismissBtn" type="button" class="icon-btn" aria-label="关闭更新提示">×</button>
+      </div>
+    </div>
+
     <div id="searchBar" class="search-bar" role="search" aria-label="会话内搜索">
       <input id="searchInput" class="search-input" type="search" placeholder="搜索对话内容… (Enter 下一个 / Esc 关闭)" aria-label="搜索关键词" />
       <span id="searchCount" class="search-count" aria-live="polite">0 / 0</span>
@@ -1068,6 +1111,7 @@
     <div class="bottombar">
       <div class="bottom-left" id="bottomMeta">等待 /pi-exec 任务…</div>
       <div class="bottom-right">
+        <button id="versionBtn" type="button" class="icon-btn version-btn" title="点击检查 GitHub Release 更新" aria-label="检查更新">v1.3.0</button>
         <button id="cleanBtn" class="icon-btn" title="清理超过 7 天的 .jsonl 日志" aria-label="清理旧日志">清理日志</button>
         <button id="sendBtn" class="icon-btn" style="display:none" title="将当前任务状态发送到 Antigravity 对话" aria-label="发送状态回对话">发回对话</button>
       </div>

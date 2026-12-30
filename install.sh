@@ -48,6 +48,7 @@ files=(
   plugin.json
   mcp_config.json
   server.py
+  updater.py
   README.md
   LICENSE
   install.sh
@@ -75,7 +76,7 @@ if [ "$source_dir" != "$target_dir" ]; then
   done
 fi
 
-chmod +x "$target_dir/install.sh" "$target_dir/server.py" "$target_dir/skills/pi-exec/scripts/pi_exec.py"
+chmod +x "$target_dir/install.sh" "$target_dir/server.py" "$target_dir/updater.py" "$target_dir/skills/pi-exec/scripts/pi_exec.py"
 
 if [ "$install_bin" = true ]; then
   mkdir -p "$bin_dir"

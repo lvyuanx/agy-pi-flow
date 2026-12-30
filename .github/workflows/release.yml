@@ -1,0 +1,80 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag (defaults to v<plugin.json version>)"
+        required: false
+        default: ""
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: "npm"
+          cache-dependency-path: ui/package-lock.json
+
+      - name: Build board UI
+        run: |
+          cd ui
+          npm ci
+          npm run build
+
+      - name: Run automated test suites
+        run: |
+          python3 -m py_compile server.py updater.py scripts/build_release.py skills/pi-exec/scripts/pi_exec.py
+          python3 -m unittest discover -s tests -v
+          node --test tests/test_ui.mjs
+
+      - name: Build release archive and SHA256
+        id: build
+        run: |
+          python3 scripts/build_release.py dist > dist/summary.json
+          cat dist/summary.json
+          VERSION=$(python3 -c 'import json; print(json.load(open("dist/summary.json"))["version"])')
+          TAG="${GITHUB_REF_NAME}"
+          if [ "${GITHUB_EVENT_NAME}" = "workflow_dispatch" ]; then
+            TAG="${{ github.event.inputs.tag }}"
+            if [ -z "$TAG" ]; then TAG="v${VERSION}"; fi
+          fi
+          if [ "$TAG" != "v${VERSION}" ]; then
+            echo "Tag (${TAG}) does not match plugin.json version (v${VERSION})" >&2
+            exit 1
+          fi
+          echo "version=${VERSION}" >> "$GITHUB_OUTPUT"
+          echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
+
+      - name: Create or update GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          TAG="${{ steps.build.outputs.tag }}"
+          VER="${{ steps.build.outputs.version }}"
+          ZIP="dist/agy-pi-flow-v${VER}.zip"
+          SHA="${ZIP}.sha256"
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" "$ZIP" "$SHA" --clobber
+          else
+            gh release create "$TAG" "$ZIP" "$SHA" \
+              --title "Agy Pi Flow ${TAG}" \
+              --generate-notes
+          fi
