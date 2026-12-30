@@ -8,6 +8,8 @@ task board view while keeping all polling tools App-Only (zero LLM token cost).
 
 from __future__ import annotations
 
+import copy
+import difflib
 import json
 import os
 import re
@@ -24,6 +26,9 @@ DEFAULT_HTML_PATH = PLUGIN_ROOT / "ui" / "dist" / "board.html"
 MAX_BRIEF_CHARS = 24000
 MAX_TOOL_OUTPUT_CHARS = 1600
 MAX_TOOL_ARGS_CHARS = 1200
+MAX_STEP_TEXT_CHARS = 4000
+MAX_POLL_STEPS = 120
+WRITE_TOOLS = {"write", "edit", "multi_edit", "apply_patch"}
 
 # In-memory cache: (path_str, mtime_ns, size) -> parsed round steps & texts
 _JSONL_CACHE: dict[tuple[str, int, int], dict[str, Any]] = {}
@@ -100,22 +105,160 @@ def _summarize_tool_args(tool_name: str, args: Any) -> tuple[str, str]:
     """Return (one_line_summary, formatted_full_args)."""
     if not isinstance(args, dict):
         s = str(args or "")
-        return _compact_one_line(s, 120), s[:MAX_TOOL_ARGS_CHARS]
+        return _compact_one_line(s, 120), s
     t = tool_name.lower()
     if t in ("bash", "powershell"):
         cmd = str(args.get("command") or args.get("cmd") or "")
-        return _compact_one_line(cmd, 120), cmd[:MAX_TOOL_ARGS_CHARS]
+        return _compact_one_line(cmd, 120), json.dumps(args, ensure_ascii=False, indent=2)
     if t in ("read", "write", "edit", "multi_edit", "ls"):
         p = str(args.get("path") or args.get("file_path") or args.get("filePath") or "")
-        pretty = json.dumps(args, ensure_ascii=False, indent=2)[:MAX_TOOL_ARGS_CHARS]
+        pretty = json.dumps(args, ensure_ascii=False, indent=2)
         return _compact_one_line(p, 120), pretty
     if t in ("grep", "find"):
         pat = str(args.get("pattern") or args.get("query") or "")
         p = str(args.get("path") or "")
-        pretty = json.dumps(args, ensure_ascii=False, indent=2)[:MAX_TOOL_ARGS_CHARS]
+        pretty = json.dumps(args, ensure_ascii=False, indent=2)
         return _compact_one_line(f"{pat} {p}".strip(), 120), pretty
-    pretty = json.dumps(args, ensure_ascii=False, indent=2)[:MAX_TOOL_ARGS_CHARS]
+    pretty = json.dumps(args, ensure_ascii=False, indent=2)
     return _compact_one_line(pretty, 120), pretty
+
+
+def _tool_meta(name: str, args: Any) -> dict[str, Any]:
+    if name == "apply_patch" and isinstance(args, str):
+        args = {"patch": args}
+    args = args if isinstance(args, dict) else {}
+    meta: dict[str, Any] = {}
+    path = args.get("path") or args.get("file_path") or args.get("filePath")
+    if path:
+        meta["path"] = str(path)
+    start = args.get("offset") or args.get("start_line")
+    if isinstance(start, int):
+        meta["start_line"] = start
+        if isinstance(args.get("limit"), int):
+            meta["end_line"] = start + args["limit"] - 1
+        elif isinstance(args.get("end_line"), int):
+            meta["end_line"] = args["end_line"]
+    if name in ("bash", "powershell"):
+        meta["command"] = str(args.get("command") or args.get("cmd") or "")
+    if name == "write":
+        meta["code"] = str(args.get("content") or "")
+    if name in ("edit", "multi_edit"):
+        diff: list[dict[str, str]] = []
+        edits = args.get("edits") if isinstance(args.get("edits"), list) else [args]
+        paths = []
+        for edit in edits:
+            if not isinstance(edit, dict):
+                continue
+            edit_path = edit.get("path") or edit.get("file_path") or path
+            if edit_path and str(edit_path) not in paths:
+                paths.append(str(edit_path))
+            old = str(edit.get("oldText", edit.get("old_string", "")))
+            new = str(edit.get("newText", edit.get("new_string", "")))
+            for line in difflib.ndiff(old.splitlines(), new.splitlines()):
+                if line[:2] in ("+ ", "- ", "  "):
+                    diff.append({"kind": {"+ ": "add", "- ": "remove", "  ": "context"}[line[:2]], "text": line[2:]})
+        meta.update(diff=diff, added=sum(x["kind"] == "add" for x in diff), deleted=sum(x["kind"] == "remove" for x in diff), paths=paths)
+        if paths:
+            meta.setdefault("path", paths[0])
+    if name == "apply_patch":
+        patch = str(args.get("patch") or args.get("input") or args.get("patchText") or "")
+        meta["paths"] = re.findall(r"^\*\*\* (?:Add|Update) File: (.+)$", patch, re.M)
+        meta["deleted_paths"] = re.findall(r"^\*\*\* Delete File: (.+)$", patch, re.M)
+        moves = re.findall(r"^\*\*\* Move to: (.+)$", patch, re.M)
+        meta["paths"].extend(moves)
+    return meta
+
+
+def _update_tool_result(step: dict[str, Any], result: Any) -> None:
+    content = result.get("content") if isinstance(result, dict) else result
+    output = _extract_text(content)
+    if output:
+        step["output_preview"] = output
+    meta = step["tool_meta"]
+    if isinstance(result, dict):
+        details = result.get("details") if isinstance(result.get("details"), dict) else {}
+        code = result.get("exitCode", details.get("exitCode"))
+        if code is not None:
+            meta["exit_code"] = code
+    if isinstance(content, list):
+        images = []
+        for index, block in enumerate(content):
+            if isinstance(block, dict) and block.get("type") == "image":
+                images.append({"index": index, "mimeType": str(block.get("mimeType") or "image/png"),
+                    "description": str(block.get("alt") or block.get("description") or "工具返回图片"),
+                    "data": str(block.get("data") or "")})
+        if images:
+            meta["images"] = images
+
+
+def _step_preview(step: dict[str, Any]) -> dict[str, Any]:
+    preview = copy.deepcopy(step)
+    for field, limit, flag in (("text", MAX_STEP_TEXT_CHARS, "truncated"), ("args_full", MAX_TOOL_ARGS_CHARS, "args_truncated"), ("output_preview", MAX_TOOL_OUTPUT_CHARS, "output_truncated")):
+        if field in preview:
+            preview[flag] = len(preview[field]) > limit
+            preview[field] = preview[field][:limit]
+    meta = preview.get("tool_meta", {})
+    for field in ("code", "command"):
+        if field in meta:
+            if len(meta[field]) > MAX_TOOL_ARGS_CHARS:
+                preview["args_truncated"] = True
+            meta[field] = meta[field][:MAX_TOOL_ARGS_CHARS]
+    if "diff" in meta:
+        diff = meta["diff"]
+        budget = MAX_STEP_TEXT_CHARS
+        bounded = []
+        for line in diff[:120]:
+            if budget <= 0:
+                break
+            bounded.append({**line, "text": line["text"][:budget]})
+            budget -= len(line["text"])
+        if bounded != diff:
+            preview["args_truncated"] = True
+        meta["diff"] = bounded
+    if "path" in meta:
+        meta["path"] = meta["path"][:MAX_TOOL_ARGS_CHARS]
+    for field in ("paths", "deleted_paths"):
+        if field in meta:
+            original = meta[field]
+            meta[field] = [path[:MAX_TOOL_ARGS_CHARS] for path in original[:30]]
+            if original != meta[field]:
+                preview["args_truncated"] = True
+    images = meta.get("images", [])
+    if len(images) > 20:
+        preview["output_truncated"] = True
+    meta_images = []
+    for image in images[:20]:
+        meta_images.append({"index": image["index"], "mimeType": image["mimeType"][:100], "description": image["description"][:240]})
+        if len(image["description"]) > 240:
+            preview["output_truncated"] = True
+    if images:
+        meta["images"] = meta_images
+    return preview
+
+
+def _written_files(repo: Path, steps: list[dict[str, Any]], fallback: list[str]) -> list[str]:
+    writes = [s for s in steps if s.get("kind") == "tool" and s.get("name", "").lower() in WRITE_TOOLS]
+    paths: list[str] = []
+    if writes:
+        for step in writes:
+            if step.get("running") or step.get("is_error") or step.get("status") != "ok":
+                continue
+            meta = step.get("tool_meta") or {}
+            candidates = meta.get("paths") or ([meta["path"]] if meta.get("path") else [])
+            paths.extend(p for p in candidates if p not in meta.get("deleted_paths", []))
+    else:
+        paths = fallback
+    result = []
+    for name in paths:
+        path = Path(name).expanduser()
+        path = (repo / path).resolve() if not path.is_absolute() else path.resolve()
+        try:
+            relative = str(path.relative_to(repo.resolve()))
+        except ValueError:
+            continue
+        if path.is_file() and relative not in result:
+            result.append(relative)
+    return result
 
 
 def _parse_brief_preview(brief_text: str, fallback_name: str) -> tuple[str, str]:
@@ -172,6 +315,15 @@ def _format_model_display(model: str | None) -> str:
     return re.sub(r"[-_]+", " ", model).upper()
 
 
+def _settle_tool_steps(steps: list[dict[str, Any]], status: str) -> list[dict[str, Any]]:
+    """Copy cached steps before closing tools whose end event was never recorded."""
+    return [
+        {**step, "running": False, "status": "error" if status == "error" else "interrupted", "is_error": status == "error"}
+        if step.get("kind") in ("tool", "think") and step.get("running") else dict(step)
+        for step in steps
+    ]
+
+
 def _parse_jsonl_cached(jsonl_path: Path) -> dict[str, Any]:
     """Parse Pi JSONL into structured steps, streaming text, and usage with mtime/size cache."""
     if not jsonl_path.is_file():
@@ -181,7 +333,7 @@ def _parse_jsonl_cached(jsonl_path: Path) -> dict[str, Any]:
             "streaming_markdown": "",
             "assistant_turns": 0,
             "tool_calls_count": 0,
-            "usage": {"input": 0, "output": 0, "cacheRead": 0, "totalTokens": 0, "cost": {"total": 0.0}},
+            "usage": {"input": 0, "output": 0, "cacheRead": 0, "cacheWrite": 0, "totalTokens": 0, "cost": {"total": 0.0}},
             "error_message": None,
         }
     try:
@@ -202,7 +354,7 @@ def _parse_jsonl_cached(jsonl_path: Path) -> dict[str, Any]:
             "streaming_markdown": "",
             "assistant_turns": 0,
             "tool_calls_count": 0,
-            "usage": {"input": 0, "output": 0, "cacheRead": 0, "totalTokens": 0, "cost": {"total": 0.0}},
+            "usage": {"input": 0, "output": 0, "cacheRead": 0, "cacheWrite": 0, "totalTokens": 0, "cost": {"total": 0.0}},
             "error_message": None,
         }
 
@@ -211,18 +363,22 @@ def _parse_jsonl_cached(jsonl_path: Path) -> dict[str, Any]:
     assistant_turns = 0
     tool_calls_count = 0
     final_markdown = ""
+    final_step_index: int | None = None
     streaming_chunks: list[str] = []
     error_message: str | None = None
     usage_total = {
         "input": 0,
         "output": 0,
         "cacheRead": 0,
+        "cacheWrite": 0,
         "totalTokens": 0,
         "cost": {"total": 0.0},
     }
     turn_num = 0
+    think_index: dict[str, int] = {}
+    latest_request_usage: dict[str, Any] | None = None
 
-    for raw_line in raw.split("\n"):
+    for event_index, raw_line in enumerate(raw.split("\n")):
         line = raw_line.rstrip("\r")
         if not line.strip():
             continue
@@ -236,16 +392,29 @@ def _parse_jsonl_cached(jsonl_path: Path) -> dict[str, Any]:
         ev_type = ev.get("type")
         if ev_type == "turn_start":
             turn_num += 1
+            think_index = {}
             streaming_chunks = []
+        elif ev_type == "message_start":
+            if (ev.get("message") or {}).get("role") == "assistant":
+                think_index = {}
         elif ev_type == "message_update":
             sub = ev.get("assistantMessageEvent")
             if not isinstance(sub, dict):
                 continue
             sub_type = sub.get("type")
-            if sub_type == "thinking_end":
-                txt = sub.get("content")
-                if isinstance(txt, str) and txt.strip():
-                    steps.append({"kind": "think", "turn": turn_num, "text": txt.strip()[:1200]})
+            if sub_type in ("thinking_delta", "thinking_end"):
+                block_id = str(sub.get("contentIndex", 0))
+                idx = think_index.get(block_id)
+                if idx is None:
+                    idx = len(steps)
+                    think_index[block_id] = idx
+                    steps.append({"kind": "think", "id": f"think:{event_index}", "turn": turn_num, "text": "", "running": True})
+                txt = sub.get("delta") if sub_type == "thinking_delta" else sub.get("content")
+                if isinstance(txt, str):
+                    steps[idx]["text"] = steps[idx]["text"] + txt if sub_type == "thinking_delta" else txt
+                steps[idx]["running"] = sub_type != "thinking_end"
+                if sub_type == "thinking_end":
+                    think_index.pop(block_id, None)
             elif sub_type == "text_delta":
                 delta = sub.get("delta")
                 if isinstance(delta, str):
@@ -269,10 +438,12 @@ def _parse_jsonl_cached(jsonl_path: Path) -> dict[str, Any]:
                 "name": tname,
                 "args_summary": args_summary,
                 "args_full": args_full,
+                "tool_meta": _tool_meta(tname.lower(), ev.get("args")),
                 "output_preview": "",
                 "is_error": False,
                 "duration_ms": None,
                 "running": True,
+                "status": "running",
             }
             tool_index_by_id[call_id] = len(steps)
             steps.append(item)
@@ -280,60 +451,88 @@ def _parse_jsonl_cached(jsonl_path: Path) -> dict[str, Any]:
             call_id = str(ev.get("toolCallId") or "")
             idx = tool_index_by_id.get(call_id)
             if idx is not None:
-                out_txt = _extract_text((ev.get("partialResult") or {}).get("content") if isinstance(ev.get("partialResult"), dict) else ev.get("partialResult"))
-                if out_txt:
-                    steps[idx]["output_preview"] = out_txt[-MAX_TOOL_OUTPUT_CHARS:]
+                _update_tool_result(steps[idx], ev.get("partialResult"))
         elif ev_type == "tool_execution_end":
             call_id = str(ev.get("toolCallId") or "")
             idx = tool_index_by_id.get(call_id)
             if idx is not None:
                 steps[idx]["running"] = False
                 steps[idx]["is_error"] = bool(ev.get("isError"))
+                steps[idx]["status"] = "error" if steps[idx]["is_error"] else "ok"
                 steps[idx]["duration_ms"] = ev.get("durationMs")
-                res_obj = ev.get("result")
-                out_txt = _extract_text(res_obj.get("content") if isinstance(res_obj, dict) else res_obj)
-                if out_txt:
-                    if len(out_txt) > MAX_TOOL_OUTPUT_CHARS:
-                        out_txt = out_txt[:MAX_TOOL_OUTPUT_CHARS] + "\n… [truncated]"
-                    steps[idx]["output_preview"] = out_txt
+                _update_tool_result(steps[idx], ev.get("result"))
+                if ev.get("exitCode") is not None:
+                    steps[idx]["tool_meta"]["exit_code"] = ev["exitCode"]
         elif ev_type == "message_end":
             msg = ev.get("message")
             if isinstance(msg, dict) and msg.get("role") == "assistant":
                 assistant_turns += 1
+                for idx in think_index.values():
+                    steps[idx]["running"] = False
+                think_index = {}
                 stop_reason = msg.get("stopReason")
                 err = msg.get("errorMessage")
                 if isinstance(err, str) and err.strip():
                     err_clean = err.strip()
                     error_message = err_clean
-                    steps.append({"kind": "retry_warn", "turn": turn_num, "text": err_clean[:500]})
-                elif stop_reason != "error":
+                    steps.append({"kind": "error", "turn": turn_num, "text": err_clean[:500]})
+                elif stop_reason == "error":
+                    error_message = "Assistant returned an error"
+                    steps.append({"kind": "error", "turn": turn_num, "text": error_message})
+                else:
                     # Subsequent healthy assistant turn cleared earlier transient error
                     error_message = None
                 u = msg.get("usage")
                 if isinstance(u, dict):
-                    for k in ("input", "output", "cacheRead", "totalTokens"):
+                    latest_request_usage = {k: int(u.get(k) or 0) for k in ("input", "cacheRead", "cacheWrite")}
+                    for k in ("input", "output", "cacheRead", "cacheWrite", "totalTokens"):
                         v = u.get(k)
                         if isinstance(v, (int, float)):
                             usage_total[k] += int(v)
                     c = u.get("cost")
                     if isinstance(c, dict) and isinstance(c.get("total"), (int, float)):
                         usage_total["cost"]["total"] = round(usage_total["cost"]["total"] + float(c["total"]), 6)
-                txt = _extract_text(msg.get("content"))
+                txt = _extract_text(msg.get("content")) or "".join(streaming_chunks).strip()
                 if txt:
-                    if stop_reason == "toolUse":
-                        # Intermediate commentary before a tool call goes into the collapsible process drawer
-                        steps.append({"kind": "commentary", "turn": turn_num, "text": txt[:1200]})
-                    else:
+                    # Keep every completed text in event order; only the latest final
+                    # is moved out of the process drawer after parsing finishes.
+                    steps.append({"kind": "commentary", "turn": turn_num, "text": txt})
+                    if stop_reason != "toolUse":
                         final_markdown = txt
+                        final_step_index = len(steps) - 1
+                    else:
+                        final_markdown = ""
+                        final_step_index = None
                 streaming_chunks = []
+        elif ev_type in ("auto_retry_start", "auto_retry_end"):
+            if ev_type == "auto_retry_start":
+                text = str(ev.get("errorMessage") or ev.get("reason") or "自动重试开始")
+            else:
+                text = "自动重试成功" if ev.get("success") else str(ev.get("finalError") or "自动重试结束")
+                if ev.get("success"):
+                    error_message = None
+                elif ev.get("finalError"):
+                    error_message = str(ev["finalError"])
+            steps.append({"kind": "retry_warn", "turn": turn_num, "text": text, "event": ev_type})
+        elif ev_type in ("compaction", "auto_compaction_start", "auto_compaction_end"):
+            text = str(ev.get("summary") or ev.get("errorMessage") or ("上下文压缩开始" if ev_type.endswith("start") else "上下文压缩结束"))
+            steps.append({"kind": "compaction", "turn": turn_num, "text": text, "event": ev_type})
+        elif ev_type == "agent_end":
+            steps = _settle_tool_steps(steps, "error" if error_message else "interrupted")
         elif ev_type == "error":
             err = ev.get("message") or ev.get("error")
             if err:
                 error_message = str(err).strip()
+                steps.append({"kind": "error", "turn": turn_num, "text": error_message[:500]})
 
     streaming_markdown = "".join(streaming_chunks).strip()
+    for index, step in enumerate(steps):
+        step.setdefault("id", f"step:{index}")
+    if final_step_index is not None and not streaming_markdown:
+        steps.pop(final_step_index)
     result = {
-        "steps": steps[-120:],
+        "steps": steps,
+        "latest_request_usage": latest_request_usage,
         "final_markdown": final_markdown,
         "streaming_markdown": streaming_markdown,
         "assistant_turns": assistant_turns,
@@ -362,6 +561,42 @@ def _resolve_repo(repo_arg: str | None) -> tuple[Path | None, dict[str, Any] | N
     return None, last_run
 
 
+def _sum_usage(usages: list[dict[str, Any]]) -> dict[str, Any]:
+    total: dict[str, Any] = {k: 0 for k in ("input", "output", "cacheRead", "cacheWrite", "totalTokens")}
+    total["cost"] = 0.0
+    for usage in usages:
+        for key in ("input", "output", "cacheRead", "cacheWrite", "totalTokens"):
+            total[key] += int(usage.get(key) or 0)
+        cost = usage.get("cost") or 0
+        total["cost"] += float(cost.get("total", 0) if isinstance(cost, dict) else cost)
+    total["cost"] = round(total["cost"], 6)
+    return total
+
+
+def _context_usage(latest: dict[str, Any]) -> dict[str, Any] | None:
+    usage = latest.get("latest_request_usage")
+    if not isinstance(usage, dict):
+        return None
+    used = sum(int(usage.get(key) or 0) for key in ("input", "cacheRead", "cacheWrite"))
+    paths = []
+    if os.environ.get("PI_CODING_AGENT_DIR"):
+        paths.append(Path(os.environ["PI_CODING_AGENT_DIR"]).expanduser() / "models.json")
+    paths.append(Path.home() / ".pi" / "agent" / "models.json")
+    for path in paths:
+        config = _read_json(path) or {}
+        providers = config.get("providers")
+        provider = providers.get(latest.get("provider"), {}) if isinstance(providers, dict) else {}
+        models = provider.get("models", []) if isinstance(provider, dict) else []
+        if not isinstance(models, list):
+            continue
+        for model in models:
+            if isinstance(model, dict) and model.get("id") == latest.get("model"):
+                capacity = model.get("contextWindow")
+                if isinstance(capacity, (int, float)) and not isinstance(capacity, bool) and capacity > 0:
+                    return {"used": used, "capacity": capacity, "percent": round(100 * used / capacity, 1)}
+    return {"used": used, "capacity": None, "percent": None}
+
+
 def _collect_tasks(repo: Path) -> dict[str, Any]:
     sessions_dir = repo / ".ai" / "sessions"
     files: list[Path] = []
@@ -375,18 +610,24 @@ def _collect_tasks(repo: Path) -> dict[str, Any]:
     tasks: list[dict[str, Any]] = []
     grand_tokens = 0
     grand_cost = 0.0
+    seen: set[str] = set()
+    live = _read_json(repo / ".ai" / "pi_exec_live_state.json")
+    if live and live.get("slug"):
+        files.append(repo / ".ai" / "pi_exec_live_state.json")
     for sf in files:
         st = _read_json(sf)
         if not st:
             continue
-        rounds = st.get("rounds") or []
+        slug = str(st.get("slug") or sf.stem)
+        if slug in seen:
+            continue
+        seen.add(slug)
+        _, rounds = _build_chat_rounds(repo, slug)
+        usage = _sum_usage([r["usage"] for r in rounds])
         last_r = rounds[-1] if rounds else {}
         tot_dur = round(sum(float(r.get("duration_sec") or 0.0) for r in rounds), 2)
-        tot_toks = sum(int(((r.get("usage") or {}).get("totalTokens")) or 0) for r in rounds)
-        tot_cost = round(
-            sum(float((((r.get("usage") or {}).get("cost") or {}).get("total")) or 0.0) for r in rounds),
-            6,
-        )
+        tot_toks = usage["totalTokens"]
+        tot_cost = usage["cost"]
         grand_tokens += tot_toks
         grand_cost = round(grand_cost + tot_cost, 6)
         tasks.append(
@@ -403,6 +644,7 @@ def _collect_tasks(repo: Path) -> dict[str, Any]:
                 "duration_sec": tot_dur,
                 "total_tokens": tot_toks,
                 "total_cost": tot_cost,
+                "usage": usage,
                 "updated_at": st.get("updated_at"),
             }
         )
@@ -412,6 +654,7 @@ def _collect_tasks(repo: Path) -> dict[str, Any]:
         "grand_tokens": grand_tokens,
         "grand_cost": grand_cost,
         "tasks": tasks,
+        "usage": _sum_usage([task["usage"] for task in tasks]),
     }
 
 
@@ -427,7 +670,7 @@ def _safe_ai_file(repo: Path, path_str: Any) -> Path | None:
     return p if p.is_file() else None
 
 
-def _build_chat_rounds(repo: Path, slug: str | None) -> tuple[dict[str, Any] | None, list[dict[str, Any]]]:
+def _build_chat_rounds(repo: Path, slug: str | None, *, full_steps: bool = False) -> tuple[dict[str, Any] | None, list[dict[str, Any]]]:
     """Build the full multi-round Pi Web conversation thread + latest state."""
     live_state = _read_json(repo / ".ai" / "pi_exec_live_state.json")
     live_matches = bool(live_state and (not slug or str(live_state.get("slug") or "") == slug))
@@ -445,6 +688,34 @@ def _build_chat_rounds(repo: Path, slug: str | None) -> tuple[dict[str, Any] | N
         session_state = _read_json(repo / ".ai" / "pi_exec_session.json")
         if session_state:
             eff_slug = str(session_state.get("slug") or "")
+
+    # One record per round. A terminal session record is committed history and
+    # wins over a stale live writer; otherwise live fields overlay the session.
+    session_rounds: dict[int, dict[str, Any]] = {}
+    if session_state and isinstance(session_state.get("rounds"), list):
+        for index, record in enumerate(session_state["rounds"], 1):
+            if isinstance(record, dict):
+                rnum = int(record.get("round") or index)
+                session_rounds[rnum] = {**session_rounds.get(rnum, {}), **record, "round": rnum}
+    live_round_num = int(live_state.get("round") or 1) if live_matches and live_state else None
+    recorded_live = session_rounds.get(live_round_num)
+    if recorded_live is not None and live_state is not None:
+        if (recorded_live.get("status") or "ok") != "running":
+            # Fill absent metadata from live, retaining the committed outcome.
+            session_rounds[live_round_num] = {
+                **live_state,
+                **recorded_live,
+                "status": recorded_live.get("status") or "ok",
+                "artifacts": {**(live_state.get("artifacts") or {}), **(recorded_live.get("artifacts") or {})},
+            }
+            live_matches = False
+        else:
+            live_state = {
+                **recorded_live,
+                **live_state,
+                "artifacts": {**(recorded_live.get("artifacts") or {}), **(live_state.get("artifacts") or {})},
+            }
+            del session_rounds[live_round_num]
 
     # Check if live_state process is actually running
     live_running = False
@@ -467,7 +738,7 @@ def _build_chat_rounds(repo: Path, slug: str | None) -> tuple[dict[str, Any] | N
         locked_provider = session_state.get("provider")
         locked_model = session_state.get("model")
         locked_effort = session_state.get("effort")
-        for r in session_state["rounds"]:
+        for r in session_rounds.values():
             if not isinstance(r, dict):
                 continue
             rnum = int(r.get("round") or len(chat_rounds) + 1)
@@ -482,11 +753,12 @@ def _build_chat_rounds(repo: Path, slug: str | None) -> tuple[dict[str, Any] | N
             last_md_p = _safe_ai_file(repo, art.get("last_md"))
             last_md = _read_text_safe(last_md_p) if last_md_p else ""
 
-            usage = r.get("usage") or (parsed["usage"] if parsed else {})
+            usage = {**(parsed["usage"] if parsed else {}), **(r.get("usage") or {})}
             tool_calls_dict = r.get("tool_calls") or {}
             tool_total = parsed["tool_calls_count"] if parsed else sum(int(v) for v in tool_calls_dict.values())
             steps = parsed["steps"] if parsed else []
-            final_md = (parsed["final_markdown"] if parsed and parsed["final_markdown"] else last_md).strip()
+            streaming_md = parsed["streaming_markdown"] if parsed else ""
+            final_md = (streaming_md or (parsed["final_markdown"] if parsed and parsed["final_markdown"] else last_md)).strip()
             model_id = r.get("observed_model") or locked_model
 
             chat_rounds.append(
@@ -494,7 +766,7 @@ def _build_chat_rounds(repo: Path, slug: str | None) -> tuple[dict[str, Any] | N
                     "round": rnum,
                     "command": r.get("command") or ("start" if rnum == 1 else "resume"),
                     "status": r.get("status") or "ok",
-                    "running": False,
+                    "running": r.get("status") == "running",
                     "started_at": r.get("started_at"),
                     "finished_at": r.get("finished_at"),
                     "started_epoch": None,
@@ -509,10 +781,13 @@ def _build_chat_rounds(repo: Path, slug: str | None) -> tuple[dict[str, Any] | N
                     "effort": r.get("observed_effort") or locked_effort,
                     "model_confirmed": r.get("model_confirmed"),
                     "steps": steps,
-                    "messages_count": max(0, int(r.get("assistant_turns") or (parsed["assistant_turns"] if parsed else 0)) - (1 if final_md else 0)),
+                    "latest_request_usage": parsed.get("latest_request_usage") if parsed else None,
+                    "context": _context_usage({"latest_request_usage": parsed.get("latest_request_usage") if parsed else None, "provider": locked_provider, "model": locked_model}),
+                    "messages_count": sum(step.get("kind") in ("think", "commentary") for step in steps),
                     "turns_total": int(r.get("assistant_turns") or (parsed["assistant_turns"] if parsed else 0)),
                     "tool_calls_count": tool_total,
                     "final_markdown": final_md,
+                    "streaming_markdown": streaming_md,
                     "error_message": (
                         parsed["error_message"]
                         if parsed is not None and r.get("stop_reason") == "stop" and r.get("process_exit_code") == 0
@@ -521,6 +796,7 @@ def _build_chat_rounds(repo: Path, slug: str | None) -> tuple[dict[str, Any] | N
                     "usage": {
                         "input": int(usage.get("input") or 0),
                         "output": int(usage.get("output") or 0),
+                        "cacheWrite": int(usage.get("cacheWrite") or 0),
                         "cacheRead": int(usage.get("cacheRead") or 0),
                         "totalTokens": int(usage.get("totalTokens") or 0),
                         "cost": float(((usage.get("cost") or {}).get("total")) or 0.0),
@@ -545,15 +821,20 @@ def _build_chat_rounds(repo: Path, slug: str | None) -> tuple[dict[str, Any] | N
 
             jsonl_p = _safe_ai_file(repo, art.get("jsonl"))
             parsed = _parse_jsonl_cached(jsonl_p) if jsonl_p else None
-            locked = live_state.get("locked") if isinstance(live_state.get("locked"), dict) else {}
+            locked = {
+                "provider": (session_state or {}).get("provider"),
+                "model": (session_state or {}).get("model"),
+                "effort": (session_state or {}).get("effort"),
+                **(live_state.get("locked") if isinstance(live_state.get("locked"), dict) else {}),
+            }
             obs = live_state.get("observed") if isinstance(live_state.get("observed"), dict) else {}
-            usage = live_state.get("usage") or (parsed["usage"] if parsed else {})
+            usage = {**(parsed["usage"] if parsed else {}), **(live_state.get("usage") or {})}
             tool_calls_dict = live_state.get("tool_calls") or {}
             tool_total = parsed["tool_calls_count"] if parsed else sum(int(v) for v in tool_calls_dict.values())
             steps = parsed["steps"] if parsed else []
             live_md = ""
             if parsed:
-                live_md = parsed["final_markdown"] or parsed["streaming_markdown"]
+                live_md = parsed["streaming_markdown"] or parsed["final_markdown"]
             # Never duplicate truncated tool-use commentary into final_markdown while actively running
             if not live_md and not live_running:
                 last_p = _safe_ai_file(repo, art.get("last_md"))
@@ -581,18 +862,22 @@ def _build_chat_rounds(repo: Path, slug: str | None) -> tuple[dict[str, Any] | N
                     "model_confirmed": live_state.get("model_confirmed"),
                     "active_tool": live_state.get("active_tool"),
                     "steps": steps,
-                    "messages_count": max(0, int(live_state.get("current_turn") or 0) - (1 if live_md and not live_running else 0)),
+                    "latest_request_usage": parsed.get("latest_request_usage") if parsed else None,
+                    "context": _context_usage({"latest_request_usage": parsed.get("latest_request_usage") if parsed else None, "provider": locked.get("provider"), "model": locked.get("model")}),
+                    "messages_count": sum(step.get("kind") in ("think", "commentary") for step in steps),
                     "turns_total": int(live_state.get("current_turn") or (parsed["assistant_turns"] if parsed else 0)),
                     "tool_calls_count": tool_total,
                     "final_markdown": live_md,
+                    "streaming_markdown": parsed["streaming_markdown"] if parsed else "",
                     "error_message": (
                         parsed["error_message"]
                         if parsed is not None and live_running
-                        else (live_state.get("error_message") if not live_running else None)
+                        else (live_state.get("error_message") or (parsed["error_message"] if parsed else None))
                     ),
                     "usage": {
                         "input": int(usage.get("input") or 0),
                         "output": int(usage.get("output") or 0),
+                        "cacheWrite": int(usage.get("cacheWrite") or 0),
                         "cacheRead": int(usage.get("cacheRead") or 0),
                         "totalTokens": int(usage.get("totalTokens") or 0),
                         "cost": float(((usage.get("cost") or {}).get("total")) or 0.0),
@@ -605,6 +890,17 @@ def _build_chat_rounds(repo: Path, slug: str | None) -> tuple[dict[str, Any] | N
                     "tool_calls": tool_calls_dict,
                 }
             )
+
+    chat_rounds.sort(key=lambda item: item["round"])
+    for item in chat_rounds:
+        if not item["running"]:
+            item["steps"] = _settle_tool_steps(item["steps"], item["status"])
+            item["active_tool"] = None
+        item["written_files"] = _written_files(repo, item["steps"], item["files_changed"])
+        item["steps_total"] = len(item["steps"])
+        item["steps_omitted"] = max(0, len(item["steps"]) - MAX_POLL_STEPS) if not full_steps else 0
+        if not full_steps:
+            item["steps"] = [_step_preview(step) for step in item["steps"][-MAX_POLL_STEPS:]]
 
     # Synthesize top-level summary state from live_state or latest round
     latest = chat_rounds[-1] if chat_rounds else None
@@ -640,6 +936,8 @@ def _build_chat_rounds(repo: Path, slug: str | None) -> tuple[dict[str, Any] | N
             "tool_touched_paths": latest["tool_touched_paths"],
             "tool_calls": latest["tool_calls"],
             "error_message": latest["error_message"],
+            "written_files": latest["written_files"],
+            "context": latest["context"],
         }
 
     return summary_state, chat_rounds
@@ -696,6 +994,9 @@ def _build_monitor_payload(
         "state": state,
         "rounds": rounds,
         "tasks_summary": tasks_summary,
+        "task_usage": _sum_usage([r["usage"] for r in rounds]),
+        "repo_usage": tasks_summary["usage"],
+        "context": (state or {}).get("context"),
         "server_time": time.time(),
     }
 
@@ -740,6 +1041,28 @@ def tool_list_pi_tasks(args: dict[str, Any]) -> dict[str, Any]:
     repo, _ = _resolve_repo(repo_arg)
     payload = _collect_tasks(repo) if repo else {"repo": None, "tasks_count": 0, "grand_tokens": 0, "grand_cost": 0.0, "tasks": []}
     return {"content": [{"type": "text", "text": f"{payload['tasks_count']} tasks"}], "structuredContent": payload}
+
+
+def tool_get_tool_detail(args: dict[str, Any]) -> dict[str, Any]:
+    repo_arg, slug, call_id = args.get("repo"), args.get("slug"), args.get("call_id")
+    if not isinstance(repo_arg, str) or not isinstance(slug, str) or not slug or Path(slug).name != slug or slug in (".", ".."):
+        raise ValueError("repo and a valid task slug are required")
+    if not isinstance(call_id, str) or not call_id:
+        raise ValueError("call_id is required")
+    round_num = int(args.get("round") or 0)
+    repo, _ = _resolve_repo(repo_arg)
+    if repo is None:
+        raise ValueError("Repository not found")
+    _, rounds = _build_chat_rounds(repo, slug, full_steps=True)
+    for record in rounds:
+        if record["round"] == round_num:
+            if call_id == "__earlier__":
+                steps = [_step_preview(step) for step in record["steps"][:-MAX_POLL_STEPS]]
+                return {"content": [], "structuredContent": {"steps": steps}}
+            for step in record["steps"]:
+                if step.get("id") == call_id:
+                    return {"content": [], "structuredContent": {"step": step}}
+    raise ValueError("Step not found in the requested task and round")
 
 
 def tool_clean_pi_logs(args: dict[str, Any]) -> dict[str, Any]:
@@ -835,6 +1158,15 @@ TOOLS_SPEC: list[dict[str, Any]] = [
         "_meta": {"ui": {"visibility": ["app"]}},
     },
     {
+        "name": "get_tool_detail",
+        "title": "Get Tool Detail",
+        "description": "App-only full step, thinking, or image detail from the selected task round.",
+        "inputSchema": {"type": "object", "required": ["repo", "slug", "round", "call_id"], "properties": {
+            "repo": {"type": "string"}, "slug": {"type": "string"}, "round": {"type": "integer", "minimum": 1},
+            "call_id": {"type": "string", "description": "Step id, or __earlier__ for omitted step previews."}}},
+        "_meta": {"ui": {"visibility": ["app"]}},
+    },
+    {
         "name": "clean_pi_logs",
         "title": "Clean Pi Logs",
         "description": "App-only utility to prune old raw .jsonl logs.",
@@ -854,6 +1186,7 @@ TOOL_HANDLERS = {
     "open_pi_board": tool_open_pi_board,
     "poll_pi_progress": tool_poll_pi_progress,
     "list_pi_tasks": tool_list_pi_tasks,
+    "get_tool_detail": tool_get_tool_detail,
     "clean_pi_logs": tool_clean_pi_logs,
 }
 

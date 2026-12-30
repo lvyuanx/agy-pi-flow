@@ -5,8 +5,15 @@ import {
 } from '@modelcontextprotocol/ext-apps';
 import {z} from 'zod';
 
+interface ToolImage { index?: number; mimeType: string; description?: string; data?: string }
+interface ToolMeta {
+  path?: string; start_line?: number; end_line?: number; command?: string; exit_code?: number;
+  diff?: {kind: 'add' | 'remove' | 'context'; text: string}[];
+  added?: number; deleted?: number; images?: ToolImage[]; code?: string;
+}
+interface Usage {input: number; output: number; cacheRead: number; cacheWrite: number; totalTokens?: number; cost: number}
 interface StepItem {
-  kind: 'think' | 'commentary' | 'tool' | 'retry_warn';
+  kind: 'think' | 'commentary' | 'tool' | 'retry_warn' | 'error' | 'compaction';
   turn?: number;
   id?: string;
   text?: string;
@@ -17,6 +24,11 @@ interface StepItem {
   is_error?: boolean;
   duration_ms?: number | null;
   running?: boolean;
+  status?: string;
+  truncated?: boolean;
+  args_truncated?: boolean;
+  output_truncated?: boolean;
+  tool_meta?: ToolMeta;
 }
 
 interface DiffFile {
@@ -46,15 +58,20 @@ interface ChatRound {
   model_confirmed?: boolean | null;
   active_tool?: {name?: string; summary?: string; started_epoch?: number} | null;
   steps: StepItem[];
+  steps_total?: number;
+  steps_omitted?: number;
+  written_files?: string[];
   messages_count: number;
   turns_total: number;
   tool_calls_count: number;
   final_markdown: string;
+  streaming_markdown?: string;
   error_message?: string | null;
   usage: {
     input: number;
     output: number;
     cacheRead: number;
+    cacheWrite: number;
     totalTokens: number;
     cost: number;
   };
@@ -75,6 +92,9 @@ interface TaskRow {
 }
 
 interface MonitorPayload {
+  task_usage?: Usage;
+  repo_usage?: Usage;
+  context?: {used: number; capacity: number; percent: number} | null;
   has_data?: boolean;
   repo?: string | null;
   slug?: string | null;
@@ -94,7 +114,7 @@ interface MonitorPayload {
     model_confirmed?: boolean | null;
     active_tool?: {name?: string; summary?: string} | null;
     current_turn?: number;
-    usage?: {input: number; output: number; cacheRead: number; totalTokens: number; cost: number};
+    usage?: {input: number; output: number; cacheRead: number; cacheWrite: number; totalTokens: number; cost: number};
     cache_hit_pct?: number;
     head_changed?: boolean;
     commits_created?: string[];
@@ -119,9 +139,18 @@ const app = new App({name: 'agy-pi-flow', version: '1.2.0'}, {});
 const el = {
   statusDot: document.getElementById('statusDot')!,
   taskSelect: document.getElementById('taskSelect') as HTMLSelectElement,
+  unreadBadge: document.getElementById('unreadBadge')!,
   filesTabBtn: document.getElementById('filesTabBtn') as HTMLButtonElement,
+  searchToggleBtn: document.getElementById('searchToggleBtn') as HTMLButtonElement,
   autoFollowBtn: document.getElementById('autoFollowBtn') as HTMLButtonElement,
   refreshBtn: document.getElementById('refreshBtn') as HTMLButtonElement,
+  searchBar: document.getElementById('searchBar')!,
+  searchInput: document.getElementById('searchInput') as HTMLInputElement,
+  searchCount: document.getElementById('searchCount')!,
+  searchPrevBtn: document.getElementById('searchPrevBtn') as HTMLButtonElement,
+  searchNextBtn: document.getElementById('searchNextBtn') as HTMLButtonElement,
+  searchCloseBtn: document.getElementById('searchCloseBtn') as HTMLButtonElement,
+  roundNav: document.getElementById('roundNav')!,
   scrollArea: document.getElementById('scrollArea')!,
   viewChat: document.getElementById('viewChat')!,
   viewFiles: document.getElementById('viewFiles')!,
@@ -138,7 +167,8 @@ let currentPayload: MonitorPayload | null = null;
 let activeView: 'chat' | 'files' = 'chat';
 let autoFollow = true;
 let pollingTimer: number | null = null;
-let pollingInFlight = false;
+let pollSeq = 0;
+let lastSuccessAt: number | null = null;
 let canMessage = false;
 let lastRenderSignature = '';
 let toastTimer: number | null = null;
@@ -148,6 +178,84 @@ const expandedProcessRounds = new Set<string>();
 const collapsedProcessRounds = new Set<string>();
 const expandedBriefRounds = new Set<string>();
 const expandedToolIds = new Set<string>();
+const collapsedToolIds = new Set<string>();
+const codeBlockCollapsed = new Map<string, boolean>();
+const thinkingOpen = new Map<string, boolean>();
+const detailCache = new Map<string, StepItem>();
+const detailVersions = new Map<string, number>();
+const detailPollPayloads = new Map<string, MonitorPayload | null>();
+const detailRequests = new Map<string, Promise<StepItem>>();
+const taskScroll = new Map<string, {top: number; atBottom: boolean}>();
+const knownTaskStatuses = new Map<string, string>();
+const unreadTasks = new Set<string>();
+let renderedTaskKey = '';
+let searchOpen = false;
+let searchQuery = '';
+let searchHits: HTMLElement[] = [];
+let searchIndex = -1;
+const CODE_COLLAPSE_THRESHOLD = 24;
+
+function taskKey(repo: string | null = currentRepo, slug: string | null = currentSlug): string {
+  return `${repo || ''}::${slug || 'default'}`;
+}
+
+function patchChildren(parent: Node, next: Node): void {
+  const desired = Array.from(next.childNodes);
+  const oldByKey = new Map(Array.from(parent.childNodes).filter((n) => n.nodeType === 1)
+    .map((n) => [(n as HTMLElement).dataset.patchKey, n]).filter(([key]) => Boolean(key)) as [string, Node][]);
+  let cursor = parent.firstChild;
+  for (const candidate of desired) {
+    const key = candidate.nodeType === 1 ? (candidate as HTMLElement).dataset.patchKey : undefined;
+    let existing = key ? oldByKey.get(key) : cursor;
+    if (existing && (existing.nodeType !== candidate.nodeType || existing.nodeName !== candidate.nodeName ||
+      (!key && existing.nodeType === 1 && (existing as HTMLElement).dataset.patchKey))) existing = undefined;
+    if (!existing) {
+      parent.insertBefore(candidate, cursor);
+      continue;
+    }
+    if (existing !== cursor) parent.insertBefore(existing, cursor);
+    if (existing.nodeType === 3) {
+      const selection = document.getSelection?.();
+      const selected = selection && !selection.isCollapsed &&
+        (selection.anchorNode === existing || selection.focusNode === existing);
+      if (!selected && existing.nodeValue !== candidate.nodeValue) existing.nodeValue = candidate.nodeValue;
+    } else if (existing.nodeType === 1) {
+      const old = existing as HTMLElement;
+      const fresh = candidate as HTMLElement;
+      if (!old.dataset.preserve || old.dataset.preserve !== fresh.dataset.preserve) {
+        for (const attr of Array.from(old.attributes)) {
+          if (attr.name === 'open' || attr.name === 'aria-expanded') continue;
+          if (!fresh.hasAttribute(attr.name)) old.removeAttribute(attr.name);
+        }
+        for (const attr of Array.from(fresh.attributes)) {
+          if (attr.name === 'open' || attr.name === 'aria-expanded') continue;
+          let value = attr.value;
+          if (attr.name === 'class' && fresh.classList.contains('markdown-code-block')) {
+            const ck = fresh.dataset.codeKey;
+            if (ck && codeBlockCollapsed.has(ck)) {
+              value = codeBlockCollapsed.get(ck) ? 'markdown-code-block collapsed' : 'markdown-code-block';
+            } else if (old.classList.contains('collapsed') && !value.includes('collapsed')) {
+              value += ' collapsed';
+            }
+          }
+          if (old.getAttribute(attr.name) !== value) old.setAttribute(attr.name, value);
+        }
+        patchChildren(old, fresh);
+      }
+    }
+    cursor = existing.nextSibling;
+  }
+  while (cursor) {
+    const nextSibling = cursor.nextSibling;
+    parent.removeChild(cursor);
+    cursor = nextSibling;
+  }
+}
+
+function keyed(node: HTMLElement, key: string): HTMLElement {
+  node.dataset.patchKey = key;
+  return node;
+}
 
 function showToast(msg: string): void {
   el.toast.textContent = msg;
@@ -206,21 +314,121 @@ function updateScrollButton(): void {
   el.scrollBottomBtn.classList.toggle('visible', show);
 }
 
+function langFromPath(path: string | undefined): string {
+  if (!path) return 'text';
+  const ext = (path.split('.').pop() || '').toLowerCase();
+  const map: Record<string, string> = {
+    ts: 'ts', tsx: 'tsx', js: 'js', jsx: 'jsx', mjs: 'js', cjs: 'js',
+    py: 'python', sh: 'bash', zsh: 'zsh', bash: 'bash',
+    json: 'json', yml: 'yaml', yaml: 'yaml', toml: 'toml',
+    md: 'md', html: 'html', css: 'css', scss: 'css',
+    go: 'go', rs: 'rust', java: 'java', c: 'c', cpp: 'cpp', h: 'c', sql: 'sql', diff: 'diff', patch: 'diff',
+  };
+  return map[ext] || 'text';
+}
+
+const SHELL_TOKEN_RE = /(?:#.*$)|(?:"(?:\\.|[^"\\])*")|(?:'[^']*')|(?:(?:^|\s)(--?[A-Za-z0-9][A-Za-z0-9_-]*))|\b(?:sudo|git|cd|ls|rm|cp|mv|mkdir|cat|echo|python3|python|node|npm|npx|pi|pi-exec|curl|pytest|rg|grep|find|sed|awk|chmod|export|source|test|dd|sync|umount|if|then|else|fi|for|do|done|while|case|esac)\b/g;
+const CODE_TOKEN_RE = /(?:\/\/.*$|#.*$)|(?:"(?:\\.|[^"\\])*")|(?:'(?:\\.|[^'\\])*')|(?:`(?:\\.|[^`\\])*`)|\b\d+(?:\.\d+)?\b|\b(?:def|class|return|import|from|as|const|let|var|function|async|await|if|elif|else|for|while|try|except|finally|catch|throw|raise|export|default|interface|type|extends|implements|new|this|self|super|true|false|null|None|True|False|void|pub|fn|struct|enum|impl|match|use|mod|package|func|go|defer|select|chan|in|of|not|and|or|yield|with|pass|break|continue)\b/g;
+
+// Single-pass tokenizer: escapes every slice individually and never re-scans emitted HTML.
 function highlightCodeLine(line: string, lang: string): string {
-  const escaped = escapeHtml(line);
-  if (!escaped) return '&nbsp;';
-  const trimmed = line.trim();
-  if (trimmed.startsWith('#') || trimmed.startsWith('//')) {
-    return `<span class="tok-cmt">${escaped}</span>`;
+  if (!line) return '&nbsp;';
+  if (/^(diff|patch)$/i.test(lang)) {
+    if (line.startsWith('+') && !line.startsWith('+++')) return `<span class="tok-diff-add">${escapeHtml(line)}</span>`;
+    if (line.startsWith('-') && !line.startsWith('---')) return `<span class="tok-diff-del">${escapeHtml(line)}</span>`;
+    if (line.startsWith('@@')) return `<span class="tok-diff-hunk">${escapeHtml(line)}</span>`;
+    return escapeHtml(line);
   }
-  let out = escaped.replace(/(&quot;[^&]*?&quot;|'[^']*?')/g, '<span class="tok-str">$1</span>');
-  if (/^(bash|sh|zsh|shell)$/i.test(lang)) {
-    out = out.replace(/(^|\s)(--?[A-Za-z0-9_-]+)/g, '$1<span class="tok-flag">$2</span>');
-    out = out.replace(/(^|\s)(sudo|git|cd|ls|rm|cp|mv|mkdir|cat|echo|python3|npm|npx|pi|pi-exec|curl|pytest|dd|sync|umount)(?=\s|$)/g, '$1<span class="tok-kw">$2</span>');
+  const isShell = /^(bash|sh|zsh|shell)$/i.test(lang);
+  const re = isShell ? SHELL_TOKEN_RE : CODE_TOKEN_RE;
+  re.lastIndex = 0;
+  let out = '';
+  let last = 0;
+  let m: RegExpExecArray | null;
+  while ((m = re.exec(line)) !== null) {
+    const start = m.index;
+    const tok = m[0];
+    if (start > last) out += escapeHtml(line.slice(last, start));
+    if (isShell && m[1]) {
+      const lead = tok.slice(0, tok.length - m[1].length);
+      if (lead) out += escapeHtml(lead);
+      out += `<span class="tok-flag">${escapeHtml(m[1])}</span>`;
+    } else if (tok.startsWith('#') || tok.startsWith('//')) {
+      out += `<span class="tok-cmt">${escapeHtml(tok)}</span>`;
+    } else if (tok.startsWith('"') || tok.startsWith("'") || tok.startsWith('`')) {
+      out += `<span class="tok-str">${escapeHtml(tok)}</span>`;
+    } else if (/^\d/.test(tok)) {
+      out += `<span class="tok-num">${escapeHtml(tok)}</span>`;
+    } else {
+      out += `<span class="tok-kw">${escapeHtml(tok)}</span>`;
+    }
+    last = start + tok.length;
+  }
+  if (last < line.length) out += escapeHtml(line.slice(last));
+  return out || '&nbsp;';
+}
+
+function safeDecodeSegment(raw: string): string | null {
+  try { return decodeURIComponent(raw); } catch { return null; }
+}
+
+function parseFileLinkTarget(raw: string): {path: string; line?: number} | null {
+  const trimmed = raw.trim();
+  if (!trimmed || /[\u0000-\u0020\u007f\\]/.test(trimmed) || /&#/.test(trimmed)) return null;
+  let candidate = trimmed;
+  let line: number | undefined;
+  const hashLine = candidate.match(/#L(\d+)(?:-L?\d+)?$/i);
+  if (hashLine) {
+    line = Number(hashLine[1]);
+    candidate = candidate.slice(0, hashLine.index);
   } else {
-    out = out.replace(/\b(def|class|return|import|from|const|let|var|function|async|await|if|else|for|while|try|except|catch|export|interface|type)\b/g, '<span class="tok-kw">$1</span>');
+    const colonLine = candidate.match(/:(\d+)(?:-\d+)?$/);
+    if (colonLine) {
+      line = Number(colonLine[1]);
+      candidate = candidate.slice(0, colonLine.index);
+    }
   }
-  return out;
+  if (!candidate || candidate.includes(':')) return null;
+  const decoded = safeDecodeSegment(candidate);
+  if (decoded === null || /[\u0000-\u001f\\]/.test(decoded)) return null;
+  if (decoded.startsWith('//')) return null;
+  const segs = decoded.split('/');
+  if (segs.some((s) => s === '..')) return null;
+  if (decoded.startsWith('/')) return {path: decoded, line};
+  // Relative file path must look like a path or file with extension (avoids bare words).
+  if (/^(?:\.\/)?[A-Za-z0-9._@+-]+(?:\/[A-Za-z0-9._@+-]+)*$/.test(decoded) && (decoded.includes('/') || /\.[A-Za-z0-9]{1,10}$/.test(decoded))) {
+    return {path: decoded.replace(/^\.\//, ''), line};
+  }
+  return null;
+}
+
+function encodeFileUri(fullPath: string): string {
+  const encoded = fullPath.split('/').map((seg) => encodeURIComponent(seg)).join('/');
+  return `file://${encoded.startsWith('/') ? encoded : `/${encoded}`}`;
+}
+
+function sanitizeHref(raw: string): string | null {
+  const href = raw.trim();
+  if (!href || /[\u0000-\u0020\u007f\\]/.test(href) || /&#/.test(href)) return null;
+  if (href.startsWith('#')) return href;
+  if (/^(https?:|mailto:)/i.test(href)) {
+    try { return new URL(href).href; } catch { return null; }
+  }
+  if (/^file:\/\//i.test(href)) {
+    try {
+      const url = new URL(href);
+      if (url.hostname || url.search) return null;
+      const path = safeDecodeSegment(url.pathname);
+      if (!path || !path.startsWith('/') || /[\u0000-\u001f\\]/.test(path)) return null;
+      const hashLine = url.hash.match(/^#L(\d+)(?:-L?\d+)?$/i);
+      if (url.hash && !hashLine) return null;
+      return hashLine ? `${path}:${hashLine[1]}` : path;
+    } catch { return null; }
+  }
+  // Reject any remaining protocol scheme (e.g. javascript:, data:, vbscript:, ftp:) unless it is a valid path:line.
+  const fileTarget = parseFileLinkTarget(href);
+  if (fileTarget) return fileTarget.line ? `${fileTarget.path}:${fileTarget.line}` : fileTarget.path;
+  return null;
 }
 
 function renderInlineMarkdown(text: string): string {
@@ -231,15 +439,32 @@ function renderInlineMarkdown(text: string): string {
     codeSlots.push(`<code class="inline-code">${escapeHtml(code)}</code>`);
     return `\u0000CODE${idx}\u0000`;
   });
-  s = escapeHtml(s);
-  // Links [label](url)
-  s = s.replace(/\[([^\]]+)\]\(([^)\s]+)\)/g, (_m, label, url) => {
-    const safeUrl = url.replace(/"/g, '&quot;');
-    return `<a href="${safeUrl}" data-md-link="${safeUrl}">${label}</a>`;
+  // Protect markdown images ![alt](url) before links
+  const linkSlots: string[] = [];
+  s = s.replace(/!\[([^\]]*)\]\(([^)\s]+)\)/g, (_m, alt, url) => {
+    const idx = linkSlots.length;
+    const href = sanitizeHref(url);
+    if (href && /^https?:/i.test(href)) {
+      linkSlots.push(`<img class="md-image" src="${escapeHtml(href)}" alt="${escapeHtml(alt || '图片')}" loading="lazy" />`);
+    } else {
+      linkSlots.push(`<span class="inline-code">[图片: ${escapeHtml(alt || url)}]</span>`);
+    }
+    return `\u0000LINK${idx}\u0000`;
   });
-  // Bold & italic
+  // Protect links before escaping, so HTML entities cannot hide a protocol.
+  s = s.replace(/\[([^\]]+)\]\(([^)\s]+)\)/g, (_m, label, url) => {
+    const href = sanitizeHref(url);
+    const idx = linkSlots.length;
+    const isWeb = Boolean(href && /^(https?:|mailto:|#)/i.test(href));
+    linkSlots.push(href ? `<a href="${isWeb ? escapeHtml(href) : '#'}" data-md-link="${escapeHtml(href)}">${escapeHtml(label)}</a>` : escapeHtml(label));
+    return `\u0000LINK${idx}\u0000`;
+  });
+  s = escapeHtml(s);
+  // Strikethrough, bold & italic
+  s = s.replace(/~~([^~]+)~~/g, '<del>$1</del>');
   s = s.replace(/\*\*([^*]+)\*\*/g, '<strong>$1</strong>');
   s = s.replace(/(^|[^*])\*([^*]+)\*/g, '$1<em>$2</em>');
+  s = s.replace(/\u0000LINK(\d+)\u0000/g, (_m, i) => linkSlots[Number(i)] || '');
   // Restore code spans
   s = s.replace(/\u0000CODE(\d+)\u0000/g, (_m, i) => codeSlots[Number(i)] || '');
   return s;
@@ -252,41 +477,137 @@ const SVG_FILE = '<svg width="12" height="12" viewBox="0 0 16 16" fill="none" st
 const SVG_COPY = '<svg width="11" height="11" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"><rect x="5.5" y="5.5" width="8" height="8" rx="1.5"/><path d="M10.5 5.5V3.5a1 1 0 0 0-1-1h-6a1 1 0 0 0-1 1v6a1 1 0 0 0 1 1h2"/></svg>';
 const SVG_CHECK = '<svg width="11" height="11" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M3.5 8.5 6.5 11.5 12.5 4.5"/></svg>';
 
-function renderMarkdown(md: string): string {
+const FENCE_START = /^\s{0,3}(`{3,}|~{3,})(.*)$/;
+const HR_RE = /^\s{0,3}(?:(?:-\s*){3,}|(?:\*\s*){3,}|(?:_\s*){3,})\s*$/;
+const LIST_ITEM_RE = /^(\s*)(?:([-*•])|(\d+)\.)\s+(.*)$/;
+
+function splitTableRow(row: string): string[] {
+  const cleaned = row.trim().replace(/^\|/, '').replace(/(?<!\\)\|$/, '');
+  const cells: string[] = [];
+  let cur = '';
+  for (let i = 0; i < cleaned.length; i++) {
+    if (cleaned[i] === '\\' && cleaned[i + 1] === '|') {
+      cur += '|';
+      i++;
+    } else if (cleaned[i] === '|') {
+      cells.push(cur.trim());
+      cur = '';
+    } else {
+      cur += cleaned[i];
+    }
+  }
+  cells.push(cur.trim());
+  return cells;
+}
+
+function renderListBlock(lines: string[], startIndex: number): {html: string; nextIndex: number} {
+  interface ListItem { indent: number; ordered: boolean; startNum: number; text: string; task?: boolean; }
+  const rawItems: ListItem[] = [];
+  let i = startIndex;
+  while (i < lines.length) {
+    const m = lines[i].match(LIST_ITEM_RE);
+    if (!m) break;
+    const indent = m[1].replace(/\t/g, '  ').length;
+    const ordered = Boolean(m[3]);
+    const startNum = ordered ? Number(m[3]) : 1;
+    let body = m[4];
+    let task: boolean | undefined;
+    if (!ordered) {
+      const tm = body.match(/^\[([ xX])\]\s+(.*)$/);
+      if (tm) {
+        task = tm[1].toLowerCase() === 'x';
+        body = tm[2];
+      }
+    }
+    rawItems.push({indent, ordered, startNum, text: body, task});
+    i++;
+  }
+
+  function buildNested(pos: number, minIndent: number): {html: string; next: number} {
+    const first = rawItems[pos];
+    const tag = first.ordered ? 'ol' : 'ul';
+    const startAttr = first.ordered && first.startNum !== 1 ? ` start="${first.startNum}"` : '';
+    const out: string[] = [`<${tag}${startAttr}>`];
+    let p = pos;
+    while (p < rawItems.length && rawItems[p].indent >= minIndent) {
+      const item = rawItems[p];
+      if (item.indent > minIndent) {
+        const sub = buildNested(p, item.indent);
+        const lastIdx = out.length - 1;
+        if (lastIdx >= 1 && out[lastIdx].endsWith('</li>')) {
+          out[lastIdx] = `${out[lastIdx].slice(0, -5)}${sub.html}</li>`;
+        } else {
+          out.push(sub.html);
+        }
+        p = sub.next;
+        continue;
+      }
+      if (item.ordered !== first.ordered) break;
+      const content = renderInlineMarkdown(item.text);
+      if (item.task !== undefined) {
+        out.push(`<li class="task-item"><input type="checkbox" disabled${item.task ? ' checked' : ''} aria-label="${item.task ? '已完成' : '未完成'}" /><span>${content}</span></li>`);
+      } else {
+        out.push(`<li>${content}</li>`);
+      }
+      p++;
+    }
+    out.push(`</${tag}>`);
+    return {html: out.join(''), next: p};
+  }
+
+  const parts: string[] = [];
+  let idx = 0;
+  while (idx < rawItems.length) {
+    const built = buildNested(idx, rawItems[idx].indent);
+    parts.push(built.html);
+    idx = built.next;
+  }
+  return {html: parts.join(''), nextIndex: i};
+}
+
+function renderMarkdown(md: string, scopeKey = '', depth = 0): string {
   if (!md || !md.trim()) return '';
   const lines = md.replace(/\r\n/g, '\n').split('\n');
   const html: string[] = [];
   let i = 0;
+  let codeIdx = 0;
 
   while (i < lines.length) {
     const line = lines[i];
 
     // Fenced code block matching agegr/pi-web .markdown-code-block
-    const fence = line.match(/^```(\S*)\s*$/);
+    const fence = line.match(FENCE_START);
     if (fence) {
-      const lang = fence[1] || 'text';
+      const lang = fence[2].trim().split(/\s+/)[0] || 'text';
+      const closing = new RegExp(`^\\s{0,3}${fence[1][0]}{${fence[1].length},}\\s*$`);
       const codeLines: string[] = [];
       i++;
-      while (i < lines.length && !lines[i].match(/^```\s*$/)) {
+      while (i < lines.length && !closing.test(lines[i])) {
         codeLines.push(lines[i]);
         i++;
       }
       if (i < lines.length) i++;
       const rawCode = codeLines.join('\n');
       const encodedRaw = encodeURIComponent(rawCode);
+      const codeKey = scopeKey ? `${scopeKey}::code-${codeIdx}` : `code-${codeIdx}`;
+      codeIdx++;
+      const isLong = codeLines.length > CODE_COLLAPSE_THRESHOLD;
+      const collapsed = codeBlockCollapsed.has(codeKey) ? Boolean(codeBlockCollapsed.get(codeKey)) : isLong;
       const renderedLines = codeLines
         .map(
           (cl, idx) =>
             `<div class="markdown-code-line"><span class="markdown-code-line-number" data-line-number="${idx + 1}"></span><span class="markdown-code-line-text">${highlightCodeLine(cl, lang)}</span></div>`,
         )
         .join('');
+      const lineBadge = isLong ? `<span class="markdown-code-lines-badge">· ${codeLines.length} 行</span>` : '';
       html.push(
-        `<div class="markdown-code-block">` +
+        `<div class="markdown-code-block${collapsed ? ' collapsed' : ''}" data-code-key="${escapeHtml(codeKey)}">` +
           `<div class="markdown-code-header">` +
-            `<button class="markdown-code-fold" data-toggle-code="1" aria-expanded="true">${SVG_CHEVRON}<span>${escapeHtml(lang)}</span></button>` +
-            `<button class="markdown-code-action" data-copy-code="${encodedRaw}">复制</button>` +
+            `<button type="button" class="markdown-code-fold" data-toggle-code="1" aria-expanded="${collapsed ? 'false' : 'true'}" aria-label="折叠或展开代码块">${SVG_CHEVRON}<span>${escapeHtml(lang)}</span>${lineBadge}</button>` +
+            `<button type="button" class="markdown-code-action" data-copy-code="${encodedRaw}" aria-label="复制代码">复制</button>` +
           `</div>` +
           `<div class="markdown-code-body">${renderedLines}</div>` +
+          (isLong ? `<button type="button" class="markdown-code-expand" data-toggle-code="1" aria-label="展开全部代码">展开全部 ${codeLines.length} 行</button>` : '') +
         `</div>`,
       );
       continue;
@@ -298,8 +619,15 @@ function renderMarkdown(md: string): string {
       continue;
     }
 
-    // Headings
-    const hm = line.match(/^(#{1,4})\s+(.+)$/);
+    // Horizontal rule
+    if (HR_RE.test(line)) {
+      html.push('<hr />');
+      i++;
+      continue;
+    }
+
+    // Headings H1-H6
+    const hm = line.match(/^(#{1,6})\s+(.+)$/);
     if (hm) {
       const lvl = hm[1].length;
       html.push(`<h${lvl}>${renderInlineMarkdown(hm[2].trim())}</h${lvl}>`);
@@ -307,42 +635,38 @@ function renderMarkdown(md: string): string {
       continue;
     }
 
-    // Table
+    // Blockquote
+    if (/^\s{0,3}>\s?/.test(line)) {
+      const qLines: string[] = [];
+      while (i < lines.length && /^\s{0,3}>\s?/.test(lines[i])) {
+        qLines.push(lines[i].replace(/^\s{0,3}>\s?/, ''));
+        i++;
+      }
+      const inner = depth < 4 ? renderMarkdown(qLines.join('\n'), `${scopeKey}::q${i}`, depth + 1) : `<p>${renderInlineMarkdown(qLines.join(' '))}</p>`;
+      html.push(`<blockquote>${inner}</blockquote>`);
+      continue;
+    }
+
+    // Table (wrapped in scrollable .table-wrap for narrow side panes)
     if (line.includes('|') && i + 1 < lines.length && /^\s*\|?[\s:-]+\|[\s|:-]*$/.test(lines[i + 1])) {
-      const parseRow = (r: string) =>
-        r.trim().replace(/^\|/, '').replace(/\|$/, '').split('|').map((c) => c.trim());
-      const headers = parseRow(line);
+      const headers = splitTableRow(line);
       i += 2;
       const bodyRows: string[][] = [];
       while (i < lines.length && lines[i].includes('|') && lines[i].trim()) {
-        bodyRows.push(parseRow(lines[i]));
+        bodyRows.push(splitTableRow(lines[i]));
         i++;
       }
       const thead = `<thead><tr>${headers.map((h) => `<th>${renderInlineMarkdown(h)}</th>`).join('')}</tr></thead>`;
       const tbody = `<tbody>${bodyRows.map((row) => `<tr>${row.map((c) => `<td>${renderInlineMarkdown(c)}</td>`).join('')}</tr>`).join('')}</tbody>`;
-      html.push(`<table>${thead}${tbody}</table>`);
+      html.push(`<div class="table-wrap"><table>${thead}${tbody}</table></div>`);
       continue;
     }
 
-    // Unordered list
-    if (/^\s*[-*•]\s+/.test(line)) {
-      const items: string[] = [];
-      while (i < lines.length && /^\s*[-*•]\s+/.test(lines[i])) {
-        items.push(`<li>${renderInlineMarkdown(lines[i].replace(/^\s*[-*•]\s+/, ''))}</li>`);
-        i++;
-      }
-      html.push(`<ul>${items.join('')}</ul>`);
-      continue;
-    }
-
-    // Ordered list
-    if (/^\s*\d+\.\s+/.test(line)) {
-      const items: string[] = [];
-      while (i < lines.length && /^\s*\d+\.\s+/.test(lines[i])) {
-        items.push(`<li>${renderInlineMarkdown(lines[i].replace(/^\s*\d+\.\s+/, ''))}</li>`);
-        i++;
-      }
-      html.push(`<ol>${items.join('')}</ol>`);
+    // Ordered / Unordered / Nested / Task list
+    if (LIST_ITEM_RE.test(line)) {
+      const listRes = renderListBlock(lines, i);
+      html.push(listRes.html);
+      i = listRes.nextIndex;
       continue;
     }
 
@@ -351,14 +675,17 @@ function renderMarkdown(md: string): string {
     while (
       i < lines.length &&
       lines[i].trim() &&
-      !lines[i].startsWith('```') &&
-      !lines[i].match(/^#{1,4}\s+/) &&
-      !/^\s*[-*•]\s+/.test(lines[i]) &&
-      !/^\s*\d+\.\s+/.test(lines[i])
+      !FENCE_START.test(lines[i]) &&
+      !HR_RE.test(lines[i]) &&
+      !lines[i].match(/^#{1,6}\s+/) &&
+      !/^\s{0,3}>\s?/.test(lines[i]) &&
+      !LIST_ITEM_RE.test(lines[i]) &&
+      !(lines[i].includes('|') && i + 1 < lines.length && /^\s*\|?[\s:-]+\|[\s|:-]*$/.test(lines[i + 1]))
     ) {
       para.push(renderInlineMarkdown(lines[i]));
       i++;
     }
+    if (para.length === 0) para.push(renderInlineMarkdown(lines[i++]));
     html.push(`<p>${para.join('<br />')}</p>`);
   }
 
@@ -366,12 +693,16 @@ function renderMarkdown(md: string): string {
 }
 
 async function openFileInSidePane(relOrAbs: string): Promise<void> {
-  if (!currentRepo && !relOrAbs.startsWith('/')) return;
-  const fullPath = relOrAbs.startsWith('/') ? relOrAbs : `${currentRepo!.replace(/\/+$/, '')}/${relOrAbs}`;
-  const uri = `file://${encodeURI(fullPath)}`;
+  const parsed = parseFileLinkTarget(relOrAbs);
+  const rawPath = parsed ? parsed.path : relOrAbs;
+  if (!currentRepo && !rawPath.startsWith('/')) return;
+  const fullPath = rawPath.startsWith('/') ? rawPath : `${currentRepo!.replace(/\/+$/, '')}/${rawPath}`;
+  const uri = encodeFileUri(fullPath);
+  const params: Record<string, any> = {tabType: 'fileView', uri};
+  if (parsed?.line) params.line = parsed.line;
   try {
     const res = await app.request(
-      {method: 'com.google.antigravity/toggle-aux-pane', params: {tabType: 'fileView', uri}},
+      {method: 'com.google.antigravity/toggle-aux-pane', params},
       z.object({isError: z.boolean().optional()}).passthrough(),
     );
     if (res?.isError) showToast('当前视图不支持侧边栏打开文件');
@@ -383,7 +714,7 @@ async function openFileInSidePane(relOrAbs: string): Promise<void> {
 function wireProseInteractions(container: HTMLElement): void {
   container.querySelectorAll<HTMLButtonElement>('[data-copy-code]').forEach((btn) => {
     btn.addEventListener('click', async () => {
-      const text = decodeURIComponent(btn.dataset.copyCode || '');
+      const text = safeDecodeSegment(btn.dataset.copyCode || '') ?? '';
       try {
         await navigator.clipboard.writeText(text);
         btn.textContent = '已复制';
@@ -396,22 +727,27 @@ function wireProseInteractions(container: HTMLElement): void {
 
   container.querySelectorAll<HTMLButtonElement>('[data-toggle-code]').forEach((btn) => {
     btn.addEventListener('click', () => {
-      const box = btn.closest('.markdown-code-block');
+      const box = btn.closest('.markdown-code-block') as HTMLElement | null;
       if (!box) return;
       const collapsed = box.classList.toggle('collapsed');
-      btn.setAttribute('aria-expanded', collapsed ? 'false' : 'true');
+      const key = box.dataset.codeKey;
+      if (key) codeBlockCollapsed.set(key, collapsed);
+      const foldBtn = box.querySelector<HTMLButtonElement>('.markdown-code-fold');
+      if (foldBtn) foldBtn.setAttribute('aria-expanded', collapsed ? 'false' : 'true');
     });
   });
 
   container.querySelectorAll<HTMLAnchorElement>('[data-md-link]').forEach((a) => {
     a.addEventListener('click', (e) => {
       e.preventDefault();
-      const href = a.dataset.mdLink || '';
-      if (href.startsWith('http://') || href.startsWith('https://')) {
+      const href = sanitizeHref(a.dataset.mdLink || '');
+      if (!href) return;
+      if (/^(https?:|mailto:)/i.test(href)) {
         void app.openLink({url: href});
-      } else if (href.startsWith('file://')) {
-        void openFileInSidePane(decodeURI(href.replace(/^file:\/\//, '')));
-      } else if (href.startsWith('/')) {
+      } else if (href.startsWith('#')) {
+        const anchor = safeDecodeSegment(href.slice(1));
+        if (anchor) document.getElementById(anchor)?.scrollIntoView();
+      } else {
         void openFileInSidePane(href);
       }
     });
@@ -420,121 +756,252 @@ function wireProseInteractions(container: HTMLElement): void {
 
 const SVG_THINK = '<svg width="12" height="12" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"><circle cx="8" cy="7" r="4.5"/><path d="M6.5 13h3M7 11.2v1.8M9 11.2v1.8"/></svg>';
 
-function renderStep(step: StepItem, roundKey: string, idx: number): HTMLElement {
-  if (step.kind === 'think') {
-    const d = document.createElement('div');
-    d.className = 'step-think';
-    const ic = document.createElement('span');
-    ic.className = 'step-think-icon';
-    ic.innerHTML = SVG_THINK;
-    const body = document.createElement('span');
-    body.innerHTML = renderInlineMarkdown(step.text || '');
-    d.append(ic, body);
-    return d;
+function imageDataUrl(image: ToolImage): string | null {
+  if (!/^image\/(png|jpeg|gif|webp|avif)$/i.test(image.mimeType) || !image.data || !/^[A-Za-z0-9+/=\r\n]+$/.test(image.data)) return null;
+  return `data:${image.mimeType};base64,${image.data}`;
+}
+
+function showImagePreview(image: ToolImage): void {
+  const src = imageDataUrl(image);
+  if (!src) return;
+  const dialog = document.createElement('dialog');
+  dialog.className = 'image-preview-dialog';
+  dialog.setAttribute('aria-label', image.description || '图片预览');
+  const close = document.createElement('button');
+  close.textContent = '关闭预览';
+  close.addEventListener('click', () => dialog.close());
+  const img = document.createElement('img');
+  img.src = src;
+  img.alt = image.description || '工具返回的图片';
+  dialog.append(close, img);
+  dialog.addEventListener('close', () => dialog.remove());
+  document.body.appendChild(dialog);
+  dialog.showModal();
+  close.focus();
+}
+
+async function loadStepDetail(step: StepItem, roundKey: string, round: number): Promise<StepItem> {
+  const key = `${roundKey}::${step.id}`;
+  const cached = detailCache.get(key);
+  if (cached && !cached.running && !step.running) return cached;
+  const pending = detailRequests.get(key);
+  if (pending) return pending;
+  const repo = currentRepo;
+  const slug = currentSlug;
+  detailPollPayloads.set(key, currentPayload);
+  const request = (async () => {
+    const result = await app.callServerTool({name: 'get_tool_detail', arguments: {repo, slug, round, call_id: step.id}});
+    const detail = (result?.structuredContent as {step?: StepItem} | undefined)?.step;
+    if (result?.isError || !detail) throw new Error('无法读取详情');
+    if (taskKey(repo, slug) !== taskKey()) throw new Error('任务已切换');
+    detailCache.set(key, detail);
+    detailVersions.set(key, (detailVersions.get(key) || 0) + 1);
+    return detail;
+  })();
+  detailRequests.set(key, request);
+  try { return await request; } finally { detailRequests.delete(key); }
+}
+
+function renderToolBody(step: StepItem): HTMLElement {
+  const body = document.createElement('div');
+  body.className = 'tool-card-body';
+  const meta = step.tool_meta || {};
+  const name = (step.name || '').toLowerCase();
+  const pre = (text: string, cls = 'tool-code-preview', lang?: string) => {
+    const node = document.createElement('pre');
+    node.className = cls;
+    if (lang && lang !== 'text') {
+      node.innerHTML = text.split('\n').map((l) => highlightCodeLine(l, lang)).join('\n');
+    } else {
+      node.textContent = text;
+    }
+    return node;
+  };
+  const fileLang = langFromPath(meta.path);
+  if (meta.path) {
+    const path = document.createElement('div'); path.className = 'tool-path';
+    path.textContent = `${meta.path}${meta.start_line ? `:${meta.start_line}${meta.end_line ? `–${meta.end_line}` : ''}` : ''}`;
+    body.appendChild(path);
   }
-  if (step.kind === 'retry_warn') {
-    const d = document.createElement('div');
+  if (meta.diff && /edit|patch/.test(name)) {
+    const stats = document.createElement('div'); stats.className = 'tool-diff-stats';
+    stats.textContent = `+${meta.added || 0} / -${meta.deleted || 0}`;
+    const diff = document.createElement('pre'); diff.className = 'tool-diff';
+    for (const line of meta.diff) {
+      const row = document.createElement('div'); row.className = `diff-line diff-${line.kind}`;
+      row.textContent = `${line.kind === 'add' ? '+' : line.kind === 'remove' ? '-' : ' '}${line.text}`;
+      diff.appendChild(row);
+    }
+    body.append(stats, diff);
+  } else if (name === 'bash' || name === 'powershell') {
+    body.appendChild(pre(meta.command || step.args_full || '', 'tool-command', 'bash'));
+    if (meta.exit_code !== undefined) {
+      const exit = document.createElement('span'); exit.className = meta.exit_code === 0 ? 'tag-ok' : 'tag-err';
+      exit.textContent = `exit ${meta.exit_code}`; body.appendChild(exit);
+    }
+  } else if (name === 'write') {
+    body.appendChild(pre(meta.code || step.args_full || '', 'tool-code-preview', fileLang));
+  } else if (name !== 'read' && step.args_full) {
+    body.appendChild(pre(step.args_full));
+  }
+  if (step.output_preview) {
+    if (name === 'bash' || name === 'powershell') {
+      const terminal = document.createElement('details'); terminal.className = 'terminal-output';
+      const summary = document.createElement('summary'); summary.textContent = '终端输出';
+      terminal.append(summary, pre(step.output_preview)); body.appendChild(terminal);
+    } else if (name === 'read') {
+      body.appendChild(pre(step.output_preview, 'tool-code-preview', fileLang));
+    } else body.appendChild(pre(step.output_preview));
+  }
+  for (const image of meta.images || []) {
+    const src = imageDataUrl(image);
+    if (!src) {
+      const label = document.createElement('div'); label.className = 'tool-image-placeholder';
+      label.textContent = `${image.description || '图片结果'} · ${image.mimeType}（展开全文加载预览）`;
+      body.appendChild(label);
+      continue;
+    }
+    const button = document.createElement('button'); button.className = 'tool-image-button';
+    button.setAttribute('aria-label', '放大图片');
+    const img = document.createElement('img'); img.src = src; img.alt = image.description || '工具返回的图片'; img.loading = 'lazy';
+    button.appendChild(img); button.addEventListener('click', () => showImagePreview(image)); body.appendChild(button);
+  }
+  if (!body.childNodes.length) body.textContent = '(无输出)';
+  return body;
+}
+
+function renderStep(step: StepItem, roundKey: string, idx: number, round = Number(roundKey.match(/::r(\d+)$/)?.[1] || 1)): HTMLElement {
+  const stepId = step.id || `${step.kind}:${step.turn || 0}:${idx}`;
+  const toolKey = `${roundKey}::${stepId}`;
+  const detail = detailCache.get(toolKey);
+  if (detail?.running && (!step.running || detailPollPayloads.get(toolKey) !== currentPayload) && !detailRequests.has(toolKey)) {
+    void loadStepDetail(step, roundKey, round).then(() => {
+      if (currentPayload) renderChat(currentPayload);
+    }).catch(() => {});
+  }
+  const shown = detail ? {...step, ...detail, running: step.running, status: step.status} : step;
+  if (step.kind === 'retry_warn' || step.kind === 'error' || step.kind === 'compaction') {
+    const d = keyed(document.createElement('div'), toolKey);
     d.className = 'step-retry-warn';
-    d.textContent = `⚠ 瞬断重试：${step.text || ''}`;
+    const label = step.kind === 'retry_warn' ? '重试' : step.kind === 'error' ? '错误' : '上下文压缩';
+    d.textContent = `${label}：${step.text || ''}`;
     return d;
   }
   if (step.kind === 'commentary') {
-    const d = document.createElement('div');
+    const d = keyed(document.createElement('div'), toolKey);
     d.className = 'step-commentary';
-    d.innerHTML = (step.text || '').split(/\n+/).map((ln) => renderInlineMarkdown(ln)).join('<br />');
+    d.innerHTML = renderMarkdown(step.text || '', toolKey);
+    wireProseInteractions(d);
     return d;
   }
-  // Tool card
-  const toolKey = `${roundKey}:${step.id || idx}`;
-  const det = document.createElement('details');
-  det.className = 'tool-card';
-  det.open = expandedToolIds.has(toolKey) || Boolean(step.running);
+  const det = keyed(document.createElement('details'), toolKey) as HTMLDetailsElement;
+  const isThinking = step.kind === 'think';
+  det.className = isThinking ? 'thinking-block' : 'tool-card';
+  det.open = isThinking ? (thinkingOpen.get(toolKey) ?? false) : expandedToolIds.has(toolKey) || (Boolean(step.running) && !collapsedToolIds.has(toolKey));
   det.addEventListener('toggle', () => {
-    if (det.open) expandedToolIds.add(toolKey);
-    else expandedToolIds.delete(toolKey);
+    if (isThinking) thinkingOpen.set(toolKey, det.open);
+    else if (det.open) { expandedToolIds.add(toolKey); collapsedToolIds.delete(toolKey); }
+    else { expandedToolIds.delete(toolKey); collapsedToolIds.add(toolKey); }
   });
-
   const sum = document.createElement('summary');
-  sum.className = 'tool-card-head';
-
-  const left = document.createElement('div');
-  left.className = 'tool-head-left';
-  const name = document.createElement('span');
-  name.className = 'tool-name';
-  name.textContent = step.name || 'tool';
-  const arg = document.createElement('span');
-  arg.className = 'tool-arg-preview';
-  arg.textContent = step.args_summary || '';
-  left.append(name, arg);
-
-  const meta = document.createElement('div');
-  meta.className = 'tool-meta';
-  if (step.running) {
-    meta.innerHTML = '<span class="tag-run">运行中…</span>';
+  sum.className = isThinking ? 'thinking-summary' : 'tool-card-head';
+  if (isThinking) {
+    sum.innerHTML = `${SVG_THINK}<span>${step.running ? '思考中…' : '思考过程'}</span>${step.running ? '<span class="thinking-pulse" aria-hidden="true"></span>' : ''}`;
   } else {
-    const stateCls = step.is_error ? 'tag-err' : 'tag-ok';
-    const stateTxt = step.is_error ? 'ERR' : 'ok';
+    const left = document.createElement('div'); left.className = 'tool-head-left';
+    const name = document.createElement('span'); name.className = 'tool-name'; name.textContent = step.name || 'tool';
+    const arg = document.createElement('span'); arg.className = 'tool-arg-preview'; arg.textContent = step.tool_meta?.path || step.args_summary || '';
+    left.append(name, arg);
+    const meta = document.createElement('div'); meta.className = 'tool-meta';
+    const stateCls = step.is_error || step.status === 'interrupted' ? 'tag-err' : 'tag-ok';
+    const stateTxt = step.status === 'interrupted' ? '已中断' : step.is_error ? 'ERR' : 'ok';
     const dur = typeof step.duration_ms === 'number' ? ` ${step.duration_ms}ms` : '';
-    meta.innerHTML = `<span class="${stateCls}">${stateTxt}${dur}</span>`;
+    meta.innerHTML = step.running ? '<span class="tag-run">运行中…</span>' : `<span class="${stateCls}">${stateTxt}${dur}</span>`;
+    sum.append(left, meta);
   }
-  sum.append(left, meta);
   det.appendChild(sum);
-
-  const body = document.createElement('div');
-  body.className = 'tool-card-body';
-  if (step.args_full) {
-    const l1 = document.createElement('div');
-    l1.className = 'tool-body-label';
-    l1.textContent = 'Arguments';
-    const c1 = document.createElement('div');
-    c1.textContent = step.args_full;
-    body.append(l1, c1);
-  }
-  if (step.output_preview) {
-    const l2 = document.createElement('div');
-    l2.className = 'tool-body-label';
-    l2.textContent = 'Output';
-    const c2 = document.createElement('div');
-    c2.textContent = step.output_preview;
-    body.append(l2, c2);
-  }
-  if (!step.args_full && !step.output_preview) {
-    body.textContent = '(无输出)';
-  }
+  const body = isThinking ? document.createElement('div') : renderToolBody(shown);
+  body.dataset.patchKey = 'step-body';
+  if (isThinking) { body.className = 'thinking-body prose'; body.innerHTML = renderMarkdown(shown.text || '', `${toolKey}::think`); wireProseInteractions(body); }
+  if (detail) body.dataset.preserve = String(detailVersions.get(toolKey) || 1);
   det.appendChild(body);
+  if (step.truncated || step.args_truncated || step.output_truncated || (step.tool_meta?.images?.length && !detail)) {
+    const button = keyed(document.createElement('button'), 'load-detail') as HTMLButtonElement;
+    button.className = 'detail-load'; button.textContent = detail ? '全文已加载' : '展开全文'; button.disabled = Boolean(detail);
+    button.addEventListener('click', async () => {
+      button.disabled = true; button.textContent = '正在加载…';
+      try {
+        const full = await loadStepDetail(step, roundKey, round);
+        const replacement = isThinking ? document.createElement('div') : renderToolBody(full);
+        if (isThinking) { replacement.className = 'thinking-body prose'; replacement.innerHTML = renderMarkdown(full.text || '', `${toolKey}::think`); wireProseInteractions(replacement); }
+        replacement.dataset.patchKey = 'step-body'; replacement.dataset.preserve = String(detailVersions.get(toolKey) || 1);
+        const visibleBody = det.querySelector('[data-patch-key="step-body"]');
+        if (visibleBody) det.replaceChild(replacement, visibleBody);
+        button.textContent = '全文已加载';
+      } catch {
+        button.disabled = false; button.textContent = '加载失败，重试';
+      }
+    });
+    det.appendChild(button);
+  }
   return det;
 }
 
 function renderChat(payload: MonitorPayload): void {
   const rounds = payload.rounds || [];
-  const wasAtBottom = isNearBottom();
-  el.viewChat.innerHTML = '';
+  const nextTaskKey = taskKey();
+  const switching = renderedTaskKey !== nextTaskKey;
+  if (switching && renderedTaskKey) taskScroll.set(renderedTaskKey, {top: el.scrollArea.scrollTop, atBottom: isNearBottom()});
+  const savedScroll = switching ? taskScroll.get(nextTaskKey) : undefined;
+  const wasAtBottom = switching ? (savedScroll?.atBottom ?? true) : isNearBottom();
+  const previousTop = savedScroll?.top ?? el.scrollArea.scrollTop;
+  const nextChat = document.createElement('div');
 
   if (rounds.length === 0) {
-    el.viewChat.innerHTML =
+    nextChat.innerHTML =
       '<div class="empty-state"><h3>等待 /pi-exec 任务</h3><p>在 Antigravity 对话中发送 <code>/pi-exec &lt;计划&gt;</code>，这里将以 Pi Web 对话形式实时展示执行过程与结果。</p></div>';
-    return;
   }
 
   for (const r of rounds) {
-    const roundKey = `${currentSlug || 'default'}:r${r.round}`;
-    const block = document.createElement('div');
+    const roundKey = `${nextTaskKey}::r${r.round}`;
+    const block = keyed(document.createElement('div'), roundKey);
     block.className = 'round-block';
 
     // 1. User Bubble (right-aligned)
     const userWrap = document.createElement('div');
     userWrap.className = 'user-wrap';
+    userWrap.dataset.patchKey = 'brief';
     const bubble = document.createElement('div');
     bubble.className = 'user-bubble';
+    const headRow = document.createElement('div');
+    headRow.className = 'user-bubble-head';
     const bTitle = document.createElement('div');
     bTitle.className = 'user-bubble-title';
     bTitle.textContent = r.brief_title || `Round ${r.round}`;
-    bubble.appendChild(bTitle);
+    const briefCopyText = r.brief_full || r.brief_summary || r.brief_title || '';
+    const bCopy = document.createElement('button');
+    bCopy.type = 'button';
+    bCopy.className = 'msg-copy-btn';
+    bCopy.title = '复制简报全文';
+    bCopy.setAttribute('aria-label', '复制简报全文');
+    bCopy.innerHTML = SVG_COPY;
+    bCopy.addEventListener('click', async () => {
+      try {
+        await navigator.clipboard.writeText(briefCopyText);
+        bCopy.innerHTML = SVG_CHECK;
+        showToast('已复制简报');
+        window.setTimeout(() => (bCopy.innerHTML = SVG_COPY), 1400);
+      } catch {
+        showToast('剪贴板不可用');
+      }
+    });
+    headRow.append(bTitle, bCopy);
+    bubble.appendChild(headRow);
 
     if (r.brief_summary && r.brief_summary !== r.brief_title) {
       const bSub = document.createElement('div');
       bSub.className = 'user-bubble-sub';
-      bSub.innerHTML = renderMarkdown(r.brief_summary);
+      bSub.innerHTML = renderMarkdown(r.brief_summary, `${roundKey}::brief-sub`);
       wireProseInteractions(bSub);
       bubble.appendChild(bSub);
     }
@@ -542,12 +1009,14 @@ function renderChat(payload: MonitorPayload): void {
     if (r.brief_full && r.brief_full.length > (r.brief_summary?.length || 0) + 40) {
       const isExp = expandedBriefRounds.has(roundKey);
       const toggle = document.createElement('button');
+      toggle.type = 'button';
       toggle.className = 'brief-toggle';
       toggle.textContent = isExp ? '收起完整简报 ▴' : '查看完整简报 ▾';
       const fullDiv = document.createElement('div');
       fullDiv.className = 'brief-full';
       fullDiv.style.display = isExp ? 'block' : 'none';
-      fullDiv.textContent = r.brief_full;
+      fullDiv.innerHTML = renderMarkdown(r.brief_full, `${roundKey}::brief-full`);
+      wireProseInteractions(fullDiv);
       toggle.addEventListener('click', () => {
         if (expandedBriefRounds.has(roundKey)) {
           expandedBriefRounds.delete(roundKey);
@@ -577,6 +1046,7 @@ function renderChat(payload: MonitorPayload): void {
     if (hasSteps) {
       const det = document.createElement('details');
       det.className = 'process-details';
+      det.dataset.patchKey = 'process';
       const defaultOpen = r.running && !collapsedProcessRounds.has(roundKey);
       det.open = expandedProcessRounds.has(roundKey) || defaultOpen;
       det.addEventListener('toggle', () => {
@@ -594,7 +1064,7 @@ function renderChat(payload: MonitorPayload): void {
       const elapsedSec = r.running && typeof r.started_epoch === 'number'
         ? Math.max(0, Date.now() / 1000 - r.started_epoch)
         : r.duration_sec;
-      const msgCount = Math.max(1, r.messages_count || r.turns_total || 1);
+      const msgCount = Math.max(0, r.messages_count || 0);
       const costStr = `$${(r.usage?.cost || 0).toFixed(4)}`;
 
       const chev = document.createElement('span');
@@ -614,13 +1084,20 @@ function renderChat(payload: MonitorPayload): void {
 
       const stepsWrap = document.createElement('div');
       stepsWrap.className = 'process-steps';
+      stepsWrap.dataset.patchKey = 'steps';
+      if (r.steps_omitted) {
+        const omitted = keyed(document.createElement('div'), 'omitted');
+        omitted.className = 'steps-omitted';
+        omitted.textContent = `已省略较早 ${r.steps_omitted} 步 · 共 ${r.steps_total || r.steps.length + r.steps_omitted} 步`;
+        stepsWrap.appendChild(omitted);
+      }
       if (r.steps.length === 0 && r.running) {
         const waitEl = document.createElement('div');
         waitEl.className = 'step-think';
         waitEl.textContent = 'Pi 正在初始化并分析任务简报…';
         stepsWrap.appendChild(waitEl);
       } else {
-        r.steps.forEach((st, idx) => stepsWrap.appendChild(renderStep(st, roundKey, idx)));
+        r.steps.forEach((st, idx) => stepsWrap.appendChild(renderStep(st, roundKey, idx + (r.steps_omitted || 0), r.round)));
       }
       det.appendChild(stepsWrap);
       block.appendChild(det);
@@ -629,6 +1106,7 @@ function renderChat(payload: MonitorPayload): void {
     // 3. Model Eyebrow (GPT 6 ASTRA)
     const eyebrow = document.createElement('div');
     eyebrow.className = 'assistant-eyebrow';
+    eyebrow.dataset.patchKey = 'model';
     eyebrow.appendChild(document.createTextNode(r.model_display || 'PI AGENT'));
     if (r.effort) {
       const ef = document.createElement('span');
@@ -651,15 +1129,18 @@ function renderChat(payload: MonitorPayload): void {
     block.appendChild(eyebrow);
 
     // 4. Assistant Final / Streaming Markdown Reply
-    if (r.final_markdown) {
+    const reply = r.running && r.streaming_markdown ? r.streaming_markdown : r.final_markdown;
+    if (reply) {
       const prose = document.createElement('div');
       prose.className = 'prose';
-      prose.innerHTML = renderMarkdown(r.final_markdown);
+      prose.dataset.patchKey = 'reply';
+      prose.innerHTML = renderMarkdown(reply, `${roundKey}::reply`);
       wireProseInteractions(prose);
       block.appendChild(prose);
     } else if (r.running) {
       const typing = document.createElement('div');
       typing.className = 'typing-row';
+      typing.dataset.patchKey = 'typing';
       const label = r.active_tool?.name ? `Pi 正在执行 ${r.active_tool.name}…` : 'Pi 正在思考与执行中…';
       typing.innerHTML = `<span class="status-dot running"></span><span>${escapeHtml(label)}</span>`;
       block.appendChild(typing);
@@ -668,6 +1149,7 @@ function renderChat(payload: MonitorPayload): void {
     if (r.error_message) {
       const errBox = document.createElement('div');
       errBox.className = 'inline-alert err';
+      errBox.dataset.patchKey = 'error';
       errBox.textContent = `${r.status.toUpperCase()}：${r.error_message}`;
       block.appendChild(errBox);
     }
@@ -675,20 +1157,21 @@ function renderChat(payload: MonitorPayload): void {
     if (r.head_changed) {
       const warnBox = document.createElement('div');
       warnBox.className = 'inline-alert warn';
+      warnBox.dataset.patchKey = 'head-warning';
       warnBox.textContent = `⚠ 检测到新增 Git Commit：${(r.commits_created || []).join(' · ')}`;
       block.appendChild(warnBox);
     }
 
     // 4b. Pi Web TurnWrittenFiles inline split chips (click to open in side pane, right icon copies path)
-    const writtenPaths = (r.tool_touched_paths && r.tool_touched_paths.length > 0)
-      ? r.tool_touched_paths
-      : (r.files_changed || []).filter((p) => !p.includes('__pycache__'));
+    const writtenPaths = r.written_files || [];
     if (writtenPaths.length > 0) {
       const bar = document.createElement('div');
       bar.className = 'written-files-bar';
+      bar.dataset.patchKey = 'written-files';
       for (const fp of writtenPaths) {
         const chip = document.createElement('span');
         chip.className = 'written-file-chip';
+        chip.dataset.patchKey = fp;
         const openBtn = document.createElement('button');
         openBtn.type = 'button';
         openBtn.className = 'written-file-open';
@@ -721,26 +1204,54 @@ function renderChat(payload: MonitorPayload): void {
     // 5. Pi Web Bottom Telemetry Row with crisp 9px SVG arrows
     const foot = document.createElement('div');
     foot.className = 'assistant-footer';
+    foot.dataset.patchKey = 'telemetry';
+    foot.setAttribute('aria-label', '本轮用量');
     const items = document.createElement('div');
     items.className = 'telemetry-items';
-    const u = r.usage || {input: 0, output: 0, cacheRead: 0, cost: 0};
+    const u = r.usage || {input: 0, output: 0, cacheRead: 0, cacheWrite: 0, cost: 0};
     items.innerHTML =
       `<span class="stat-part">${SVG_UP}<span>${fmtCompactNum(u.input)}</span></span>` +
       `<span class="stat-part">${SVG_DOWN}<span>${fmtCompactNum(u.output)}</span></span>` +
       `<span class="stat-part">R${fmtCompactNum(u.cacheRead)}</span>` +
+      (u.cacheWrite > 0 ? `<span class="stat-part">W${fmtCompactNum(u.cacheWrite)}</span>` : '') +
       `<span class="stat-part">$${(u.cost || 0).toFixed(4)}</span>`;
+    const footRight = document.createElement('div');
+    footRight.className = 'footer-right';
+    if (reply) {
+      const replyCopy = document.createElement('button');
+      replyCopy.type = 'button';
+      replyCopy.className = 'msg-copy-btn';
+      replyCopy.title = '复制助手回复';
+      replyCopy.setAttribute('aria-label', '复制助手回复');
+      replyCopy.innerHTML = `${SVG_COPY}<span>复制</span>`;
+      replyCopy.addEventListener('click', async () => {
+        try {
+          await navigator.clipboard.writeText(reply);
+          replyCopy.innerHTML = `${SVG_CHECK}<span>已复制</span>`;
+          showToast('已复制回复');
+          window.setTimeout(() => (replyCopy.innerHTML = `${SVG_COPY}<span>复制</span>`), 1400);
+        } catch {
+          showToast('剪贴板不可用');
+        }
+      });
+      footRight.appendChild(replyCopy);
+    }
     const tsEnd = document.createElement('span');
     tsEnd.className = 'telemetry-ts';
     tsEnd.textContent = r.running ? '运行中…' : fmtCnTime(r.finished_at || r.started_at);
-    foot.append(items, tsEnd);
+    footRight.appendChild(tsEnd);
+    foot.append(items, footRight);
     block.appendChild(foot);
 
-    el.viewChat.appendChild(block);
+    nextChat.appendChild(block);
   }
 
-  if (wasAtBottom && activeView === 'chat') {
-    el.scrollArea.scrollTop = el.scrollArea.scrollHeight;
-  }
+  patchChildren(el.viewChat, nextChat);
+  renderedTaskKey = nextTaskKey;
+  if (searchOpen && searchQuery) applySearchHighlights(false);
+  if (wasAtBottom && activeView === 'chat') el.scrollArea.scrollTop = el.scrollArea.scrollHeight;
+  else el.scrollArea.scrollTop = previousTop;
+  taskScroll.set(nextTaskKey, {top: el.scrollArea.scrollTop, atBottom: wasAtBottom});
   updateScrollButton();
 }
 
@@ -845,20 +1356,187 @@ function renderFiles(payload: MonitorPayload): void {
   c.appendChild(chips);
 }
 
+function usageLabel(usage: Usage | undefined): string {
+  if (!usage) return '';
+  return `↑${fmtCompactNum(usage.input)} ↓${fmtCompactNum(usage.output)} R${fmtCompactNum(usage.cacheRead)} W${fmtCompactNum(usage.cacheWrite)} $${(usage.cost || 0).toFixed(4)}`;
+}
+
+function formatTaskStatus(status: string | undefined): {icon: string; label: string} {
+  const s = (status || 'idle').toLowerCase();
+  if (s === 'running') return {icon: '●', label: '运行中'};
+  if (s === 'ok') return {icon: '✓', label: '完成'};
+  if (s === 'timeout') return {icon: '⏱', label: '超时'};
+  if (s === 'fallback') return {icon: '⚠', label: '限流'};
+  if (s === 'budget_exceeded') return {icon: '⚠', label: '熔断'};
+  if (s === 'interrupted') return {icon: '⚠', label: '中断'};
+  if (s === 'error' || s === 'model_mismatch') return {icon: '✗', label: '报错'};
+  return {icon: '○', label: '空闲'};
+}
+
+function clearSearchHighlights(): void {
+  const marks = el.viewChat.querySelectorAll('mark.search-hit');
+  for (const m of marks) {
+    const parent = m.parentNode;
+    if (!parent) continue;
+    parent.replaceChild(document.createTextNode(m.textContent || ''), m);
+  }
+  searchHits = [];
+  searchIndex = -1;
+}
+
+function applySearchHighlights(scrollToFirst = true): void {
+  clearSearchHighlights();
+  const q = searchQuery.trim();
+  if (!q) {
+    el.searchCount.textContent = '0 / 0';
+    return;
+  }
+  const needle = q.toLowerCase();
+  const hits: HTMLElement[] = [];
+
+  function walk(node: Node): void {
+    if (node.nodeType === 1) {
+      const elem = node as HTMLElement;
+      const tag = elem.tagName;
+      if (tag === 'BUTTON' || tag === 'INPUT' || tag === 'SCRIPT' || tag === 'STYLE' || tag === 'SVG' || tag === 'MARK') return;
+      if (elem.classList.contains('markdown-code-line-number')) return;
+      for (const child of Array.from(elem.childNodes)) walk(child);
+      return;
+    }
+    if (node.nodeType === 3 && node.nodeValue) {
+      const text = node.nodeValue;
+      const lower = text.toLowerCase();
+      let idx = lower.indexOf(needle);
+      if (idx === -1) return;
+      const parent = node.parentNode;
+      if (!parent) return;
+      let cursor = 0;
+      const frag: Node[] = [];
+      while (idx !== -1) {
+        if (idx > cursor) frag.push(document.createTextNode(text.slice(cursor, idx)));
+        const mark = document.createElement('mark');
+        mark.className = 'search-hit';
+        mark.textContent = text.slice(idx, idx + q.length);
+        frag.push(mark);
+        hits.push(mark);
+        cursor = idx + q.length;
+        idx = lower.indexOf(needle, cursor);
+      }
+      if (cursor < text.length) frag.push(document.createTextNode(text.slice(cursor)));
+      for (const part of frag) parent.insertBefore(part, node);
+      parent.removeChild(node);
+    }
+  }
+
+  walk(el.viewChat);
+  searchHits = hits;
+  if (hits.length === 0) {
+    searchIndex = -1;
+    el.searchCount.textContent = '0 / 0';
+    return;
+  }
+  searchIndex = 0;
+  focusSearchHit(scrollToFirst);
+}
+
+function focusSearchHit(scroll = true): void {
+  searchHits.forEach((h, i) => h.classList.toggle('active', i === searchIndex));
+  el.searchCount.textContent = searchHits.length > 0 ? `${searchIndex + 1} / ${searchHits.length}` : '0 / 0';
+  if (scroll && searchIndex >= 0 && searchHits[searchIndex]) {
+    searchHits[searchIndex].scrollIntoView?.({behavior: 'smooth', block: 'center'});
+  }
+}
+
+function stepSearch(delta: number): void {
+  if (searchHits.length === 0) return;
+  searchIndex = (searchIndex + delta + searchHits.length) % searchHits.length;
+  focusSearchHit(true);
+}
+
+function openSearch(): void {
+  searchOpen = true;
+  el.searchBar.classList.add('open');
+  el.searchToggleBtn.classList.add('on');
+  el.searchInput.focus();
+  if (searchQuery) applySearchHighlights(true);
+}
+
+function closeSearch(): void {
+  searchOpen = false;
+  searchQuery = '';
+  el.searchInput.value = '';
+  el.searchBar.classList.remove('open');
+  el.searchToggleBtn.classList.remove('on');
+  clearSearchHighlights();
+  el.searchCount.textContent = '0 / 0';
+}
+
+function renderRoundNav(payload: MonitorPayload): void {
+  const rounds = payload.rounds || [];
+  el.roundNav.innerHTML = '';
+  if (rounds.length <= 1 || activeView !== 'chat') {
+    el.roundNav.classList.remove('visible');
+    return;
+  }
+  el.roundNav.classList.add('visible');
+  const lbl = document.createElement('span');
+  lbl.className = 'round-nav-label';
+  lbl.textContent = '轮次:';
+  el.roundNav.appendChild(lbl);
+  const tKey = taskKey();
+  for (const r of rounds) {
+    const btn = document.createElement('button');
+    btn.type = 'button';
+    btn.className = 'round-pill';
+    if (r.running) btn.classList.add('running');
+    else if (r.status === 'error' || r.status === 'model_mismatch') btn.classList.add('err');
+    const st = formatTaskStatus(r.running ? 'running' : r.status);
+    btn.textContent = `R${r.round} ${st.icon}`;
+    btn.title = `跳转到 Round ${r.round}（${st.label}）`;
+    btn.setAttribute('aria-label', `跳转到第 ${r.round} 轮，状态${st.label}`);
+    const targetKey = `${tKey}::r${r.round}`;
+    btn.addEventListener('click', () => {
+      const target = el.viewChat.querySelector(`[data-patch-key="${targetKey}"]`) as HTMLElement | null;
+      target?.scrollIntoView?.({behavior: 'smooth', block: 'start'});
+    });
+    el.roundNav.appendChild(btn);
+  }
+}
+
 function renderChrome(payload: MonitorPayload): void {
   const st = payload.state;
   const s = (st?.status || 'idle').toLowerCase();
+  const stInfo = formatTaskStatus(s);
   el.statusDot.className = 'status-dot';
   if (s === 'running') el.statusDot.classList.add('running');
   else if (s === 'ok') el.statusDot.classList.add('ok');
   else if (s === 'timeout' || s === 'fallback' || s === 'budget_exceeded' || s === 'interrupted') el.statusDot.classList.add('warn');
   else if (s === 'error' || s === 'model_mismatch') el.statusDot.classList.add('err');
+  el.statusDot.setAttribute('aria-label', `任务状态：${stInfo.label}`);
+  el.statusDot.title = `当前状态：${stInfo.label}`;
 
   const fCount = st?.files_changed?.length || st?.tool_touched_paths?.length || 0;
   el.filesTabBtn.textContent = fCount > 0 ? `改动 (${fCount})` : '改动';
 
-  // Populate task selector
+  // Track background task completion/failure unread markers
   const tasks = payload.tasks_summary?.tasks || [];
+  const activeKey = taskKey();
+  unreadTasks.delete(activeKey);
+  for (const t of tasks) {
+    const key = taskKey(currentRepo, t.slug);
+    const nextStatus = (t.last_status || 'idle').toLowerCase();
+    const prevStatus = knownTaskStatuses.get(key);
+    if (prevStatus && prevStatus !== nextStatus && key !== activeKey && nextStatus !== 'running') {
+      unreadTasks.add(key);
+    }
+    knownTaskStatuses.set(key, nextStatus);
+  }
+  const repoUnread = tasks.filter((t) => unreadTasks.has(taskKey(currentRepo, t.slug))).length;
+  el.unreadBadge.classList.toggle('visible', repoUnread > 0);
+  el.unreadBadge.textContent = repoUnread > 0 ? `${repoUnread} 新` : '';
+  el.unreadBadge.title = repoUnread > 0 ? `${repoUnread} 个后台任务状态已更新` : '';
+
+  // Populate task selector with status tags & unread markers
   el.taskSelect.innerHTML = '';
   if (tasks.length === 0) {
     const opt = document.createElement('option');
@@ -870,7 +1548,9 @@ function renderChrome(payload: MonitorPayload): void {
     for (const t of tasks) {
       const opt = document.createElement('option');
       opt.value = t.slug;
-      opt.textContent = `${t.slug} · r${t.rounds_count}`;
+      const ti = formatTaskStatus(t.last_status);
+      const isUnread = unreadTasks.has(taskKey(currentRepo, t.slug));
+      opt.textContent = `${ti.icon} ${t.slug} · r${t.rounds_count} [${ti.label}]${isUnread ? ' · 新' : ''}`;
       if (t.slug === currentSlug) {
         opt.selected = true;
         found = true;
@@ -880,20 +1560,34 @@ function renderChrome(payload: MonitorPayload): void {
     if (!found && currentSlug) {
       const opt = document.createElement('option');
       opt.value = currentSlug;
-      opt.textContent = `${currentSlug} · live`;
+      opt.textContent = `● ${currentSlug} · live [运行中]`;
       opt.selected = true;
       el.taskSelect.prepend(opt);
     }
   }
 
-  // Bottom minimal telemetry bar
+  renderRoundNav(payload);
+
+  // Compact 2-line telemetry footer (full details in tooltip)
   if (currentRepo) {
     const totalCost = payload.tasks_summary ? `$${payload.tasks_summary.grand_cost.toFixed(4)}` : '';
     const sid = st?.session_id ? ` · ${st.session_id.slice(0, 8)}` : '';
-    el.bottomMeta.textContent = `${repoBasename(currentRepo)}${sid}${totalCost ? ' · 累计 ' + totalCost : ''}`;
-    el.bottomMeta.title = currentRepo;
+    const ctxCompact = payload.context && payload.context.capacity > 0
+      ? ` · Ctx ${payload.context.percent.toFixed(0)}%`
+      : '';
+    const ctxFull = payload.context && payload.context.capacity > 0
+      ? `Context ${payload.context.percent.toFixed(1)}% (${fmtCompactNum(payload.context.used)} / ${fmtCompactNum(payload.context.capacity)})`
+      : 'Context 容量未知';
+    const taskLine = payload.task_usage ? `任务 ${usageLabel(payload.task_usage)}` : '';
+    const repoLine = payload.repo_usage ? `仓库 $${(payload.repo_usage.cost || 0).toFixed(4)}` : totalCost ? `仓库 ${totalCost}` : '';
+    const line1 = `${repoBasename(currentRepo)}${sid}${ctxCompact}`;
+    const line2 = [taskLine, repoLine].filter(Boolean).join(' · ');
+    el.bottomMeta.textContent = [line1, line2].filter(Boolean).join('\n');
+    const repoFull = payload.repo_usage ? `仓库累计 ${usageLabel(payload.repo_usage)}` : repoLine;
+    el.bottomMeta.title = `${currentRepo}\n${taskLine}\n${repoFull}\n${ctxFull}`;
   } else {
     el.bottomMeta.textContent = '等待 /pi-exec 任务…';
+    el.bottomMeta.title = '';
   }
 }
 
@@ -908,24 +1602,7 @@ function applyPayload(payload: MonitorPayload | undefined, force = false): void 
   }
 
   // Cheap signature check to avoid unnecessary DOM rebuilds when idle
-  const sig = JSON.stringify({
-    repo: currentRepo,
-    slug: currentSlug,
-    status: payload.state?.status,
-    rounds: (payload.rounds || []).map((r) => [
-      r.round,
-      r.status,
-      r.running,
-      r.turns_total,
-      r.tool_calls_count,
-      r.steps.length,
-      r.steps.length > 0 ? r.steps[r.steps.length - 1].running : null,
-      r.final_markdown.length,
-      r.usage.totalTokens,
-      r.files_changed?.length || 0,
-    ]),
-    tasks: payload.tasks_summary?.tasks_count,
-  });
+  const sig = JSON.stringify({repo: payload.repo, slug: payload.slug, state: payload.state, rounds: payload.rounds, tasks: payload.tasks_summary});
 
   renderChrome(payload);
   if (force || sig !== lastRenderSignature || payload.state?.running) {
@@ -935,28 +1612,37 @@ function applyPayload(payload: MonitorPayload | undefined, force = false): void 
   }
 }
 
-async function pollOnce(force = false): Promise<void> {
-  if (pollingInFlight || document.hidden) return;
-  pollingInFlight = true;
+async function pollOnce(force = false, notify = false): Promise<void> {
+  if (document.hidden && !force) return;
+  const seq = ++pollSeq;
+  const repo = currentRepo;
+  const slug = currentSlug;
+  const follow = autoFollow;
+  const isCurrent = () => seq === pollSeq && repo === currentRepo && slug === currentSlug && follow === autoFollow;
+  if (pollingTimer !== null) window.clearTimeout(pollingTimer);
   try {
     const res = await app.callServerTool({
       name: 'poll_pi_progress',
-      arguments: {
-        repo: currentRepo || undefined,
-        slug: currentSlug || undefined,
-        auto_follow_latest: autoFollow,
-      },
+      arguments: {repo: repo || undefined, slug: slug || undefined, auto_follow_latest: follow},
     });
+    if (!isCurrent()) return;
     const payload = res?.structuredContent as MonitorPayload | undefined;
-    if (payload?.switched_repo && payload.repo) {
-      showToast(`已切换仓库：${repoBasename(payload.repo)}`);
+    if (res?.isError || !payload) throw new Error('无有效看板数据');
+    if (!follow && ((repo && payload.repo !== repo) || (slug && payload.slug !== slug))) {
+      throw new Error('返回任务与当前选择不一致');
     }
+    lastSuccessAt = Date.now();
     applyPayload(payload, force);
+    if (notify) showToast('已刷新');
+    else if (payload.switched_repo && payload.repo) showToast(`已切换仓库：${repoBasename(payload.repo)}`);
   } catch {
-    // Ignore transient/aborted calls
+    if (!isCurrent()) return;
+    const updated = lastSuccessAt === null ? '尚未成功更新' : `最后成功更新 ${new Date(lastSuccessAt).toLocaleTimeString()}`;
+    el.bottomMeta.textContent = `数据可能已过期 · ${updated}`;
+    el.statusDot.className = 'status-dot warn';
+    if (notify) showToast('刷新失败，请重试');
   } finally {
-    pollingInFlight = false;
-    scheduleNextPoll();
+    if (seq === pollSeq) scheduleNextPoll();
   }
 }
 
@@ -971,23 +1657,61 @@ document.querySelectorAll<HTMLButtonElement>('.seg-btn').forEach((btn) => {
   btn.addEventListener('click', () => {
     const v = btn.dataset.view as 'chat' | 'files';
     activeView = v;
-    document.querySelectorAll('.seg-btn').forEach((b) => b.classList.toggle('active', b === btn));
+    document.querySelectorAll('.seg-btn').forEach((b) => {
+      const active = b === btn;
+      b.classList.toggle('active', active);
+      b.setAttribute('aria-selected', active ? 'true' : 'false');
+    });
     el.viewChat.classList.toggle('active', v === 'chat');
     el.viewFiles.classList.toggle('active', v === 'files');
+    if (currentPayload) renderRoundNav(currentPayload);
     updateScrollButton();
   });
+});
+
+el.searchToggleBtn.addEventListener('click', () => {
+  if (searchOpen) closeSearch();
+  else openSearch();
+});
+
+el.searchInput.addEventListener('input', () => {
+  searchQuery = el.searchInput.value;
+  applySearchHighlights(true);
+});
+
+el.searchInput.addEventListener('keydown', (e) => {
+  if (e.key === 'Enter') {
+    e.preventDefault();
+    stepSearch(e.shiftKey ? -1 : 1);
+  } else if (e.key === 'Escape') {
+    e.preventDefault();
+    closeSearch();
+  }
+});
+
+el.searchPrevBtn.addEventListener('click', () => stepSearch(-1));
+el.searchNextBtn.addEventListener('click', () => stepSearch(1));
+el.searchCloseBtn.addEventListener('click', () => closeSearch());
+
+document.addEventListener('keydown', (e) => {
+  if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'f') {
+    e.preventDefault();
+    openSearch();
+  } else if (e.key === 'Escape' && searchOpen) {
+    closeSearch();
+  }
 });
 
 el.autoFollowBtn.addEventListener('click', () => {
   autoFollow = !autoFollow;
   el.autoFollowBtn.classList.toggle('on', autoFollow);
+  el.autoFollowBtn.setAttribute('aria-pressed', autoFollow ? 'true' : 'false');
   showToast(autoFollow ? '已开启跨仓库自动跟随' : '已锁定当前任务');
-  if (autoFollow) void pollOnce(true);
+  void pollOnce(true);
 });
 
 el.refreshBtn.addEventListener('click', () => {
-  void pollOnce(true);
-  showToast('已刷新');
+  void pollOnce(true, true);
 });
 
 el.taskSelect.addEventListener('change', () => {
@@ -995,12 +1719,20 @@ el.taskSelect.addEventListener('change', () => {
   if (!chosen) return;
   autoFollow = false;
   el.autoFollowBtn.classList.remove('on');
+  el.autoFollowBtn.setAttribute('aria-pressed', 'false');
   currentSlug = chosen;
+  unreadTasks.delete(taskKey(currentRepo, chosen));
   lastRenderSignature = '';
   void pollOnce(true);
 });
 
-el.scrollArea.addEventListener('scroll', updateScrollButton);
+document.addEventListener('selectionchange', () => {
+  if (document.getSelection?.()?.isCollapsed && currentPayload) renderChat(currentPayload);
+});
+el.scrollArea.addEventListener('scroll', () => {
+  if (renderedTaskKey) taskScroll.set(renderedTaskKey, {top: el.scrollArea.scrollTop, atBottom: isNearBottom()});
+  updateScrollButton();
+});
 el.scrollBottomBtn.addEventListener('click', () => {
   el.scrollArea.scrollTop = el.scrollArea.scrollHeight;
   updateScrollButton();
@@ -1051,6 +1783,8 @@ app.ontoolinput = () => {};
 app.ontoolresult = (result: any) => {
   const payload = result?.structuredContent as MonitorPayload | undefined;
   if (payload) {
+    ++pollSeq;
+    lastSuccessAt = Date.now();
     applyPayload(payload, true);
     scheduleNextPoll();
   }
