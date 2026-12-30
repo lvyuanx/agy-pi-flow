@@ -174,7 +174,7 @@ interface UpdateInstallResult {
   error?: string;
 }
 
-const app = new App({name: 'agy-pi-flow', version: '1.6.1'}, {});
+const app = new App({name: 'agy-pi-flow', version: '1.6.2'}, {});
 
 const el = {
   taskPill: document.getElementById('taskPill')!,
@@ -2044,7 +2044,7 @@ el.scrollBottomBtn.addEventListener('click', () => {
 
 function renderUpdateBanner(): void {
   const info = updateInfo;
-  const curVer = info?.current_version || '1.6.1';
+  const curVer = info?.current_version || '1.6.2';
   el.versionBtn.textContent = info?.has_update ? `v${curVer} ↑` : `v${curVer}`;
   el.versionBtn.classList.toggle('has-update', Boolean(info?.has_update));
 
@@ -2129,7 +2129,7 @@ async function checkPluginUpdate(force = false): Promise<UpdateCheckResult | nul
       if (!data.ok) showToast(`检查更新失败：${data.error || '网络异常'}`);
       else if (data.restart_required && data.installed_version) showToast(`已更新至 v${data.installed_version}，请重启 Antigravity 生效`);
       else if (data.has_update && data.latest_version) showToast(`发现新版本 v${data.latest_version}`);
-      else showToast(`当前已是最新版本 v${data.current_version || '1.6.1'}`);
+      else showToast(`当前已是最新版本 v${data.current_version || '1.6.2'}`);
     }
     return data;
   } catch {
