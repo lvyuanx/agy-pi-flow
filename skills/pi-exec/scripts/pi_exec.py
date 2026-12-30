@@ -28,6 +28,13 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
+try:
+    import fcntl
+except ImportError:  # Windows: retain atomic writes without POSIX advisory locking.
+    fcntl = None
+
+_STATE_WRITE_LOCK = threading.RLock()
+
 DEFAULT_MODEL = "gpt-6-astra"
 DEFAULT_EFFORT = "low"
 DEFAULT_TIMEOUT = 900
@@ -190,15 +197,79 @@ def get_last_run_path() -> Path:
     return _cache_root() / "last_run.json"
 
 
-def _write_last_run(payload: dict[str, Any]) -> None:
-    path = get_last_run_path()
-    try:
+def _atomic_write_json(path: Path, payload: dict[str, Any]) -> None:
+    with _STATE_WRITE_LOCK:
         path.parent.mkdir(parents=True, exist_ok=True)
-        tmp = path.with_suffix(".json.tmp")
-        tmp.write_text(json.dumps(payload, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
-        tmp.replace(path)
-    except Exception:
+        tmp = path.with_name(f"{path.name}.{os.getpid()}.tmp")
+        try:
+            tmp.write_text(json.dumps(payload, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+            tmp.replace(path)
+        finally:
+            tmp.unlink(missing_ok=True)
+
+
+def _write_last_run(payload: dict[str, Any]) -> None:
+    try:
+        _atomic_write_json(get_last_run_path(), payload)
+    except OSError:
         pass
+
+
+def _pid_alive(pid: Any) -> bool:
+    try:
+        pid = int(pid)
+        if pid <= 0:
+            return False
+        os.kill(pid, 0)
+        return True
+    except PermissionError:
+        return True
+    except (OSError, TypeError, ValueError, OverflowError):
+        return False
+
+
+def _update_run_registry(payload: dict[str, Any]) -> None:
+    """Serialize read/modify/replace on a stable lock file, never the replaced inode."""
+    if not payload.get("repo") or not payload.get("slug"):
+        return
+    path = _cache_root() / "runs.json"
+    try:
+        with _STATE_WRITE_LOCK:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            with path.with_suffix(".lock").open("a") as lock:
+                if fcntl is not None:
+                    fcntl.flock(lock.fileno(), fcntl.LOCK_EX)
+                try:
+                    try:
+                        runs = json.loads(path.read_text(encoding="utf-8"))
+                    except (OSError, ValueError):
+                        runs = {}
+                    if not isinstance(runs, dict):
+                        runs = {}
+                    runs = {key: row for key, row in runs.items() if isinstance(row, dict)}
+                    runs[f"{payload['repo']}::{payload['slug']}"] = dict(payload)
+                    running = {
+                        key: row for key, row in runs.items()
+                        if row.get("status") == "running" and _pid_alive(row.get("pid"))
+                    }
+                    ended = sorted(
+                        ((key, row) for key, row in runs.items() if key not in running),
+                        key=lambda item: str(item[1].get("updated_at") or ""), reverse=True,
+                    )[:30]
+                    _atomic_write_json(path, {**dict(ended), **running})
+                finally:
+                    if fcntl is not None:
+                        fcntl.flock(lock.fileno(), fcntl.LOCK_UN)
+    except OSError:
+        pass
+
+
+def _resolve_conversation_id(explicit: str | None, state: dict[str, Any] | None = None) -> str | None:
+    for value in (explicit, os.environ.get("ANTIGRAVITY_CONVERSATION_ID"),
+                  os.environ.get("PI_EXEC_CONVERSATION_ID"), (state or {}).get("conversation_id")):
+        if isinstance(value, str) and value.strip():
+            return value.strip()
+    return None
 
 
 def _read_last_run() -> dict[str, Any] | None:
@@ -1199,6 +1270,8 @@ class ProgressEmitter:
         self.progress_log_path = progress_log_path
         self.live_log_path = live_log_path
         self.live_state_path = live_state_path
+        self.legacy_live_log_path = _live_log_path(repo) if repo is not None else None
+        self.legacy_live_state_path = _live_state_path(repo) if repo is not None else None
         self.repo = repo
         self.emit_stderr = emit_stderr
         self.turn_num = 0
@@ -1215,7 +1288,11 @@ class ProgressEmitter:
         self.live_log_path.parent.mkdir(parents=True, exist_ok=True)
         self.progress_log_path.write_text("", encoding="utf-8")
         self.live_log_path.write_text("", encoding="utf-8")
+        if self.legacy_live_log_path is not None and self.legacy_live_log_path != self.live_log_path:
+            self.legacy_live_log_path.parent.mkdir(parents=True, exist_ok=True)
+            self.legacy_live_log_path.write_text("", encoding="utf-8")
         self._flush_state_locked()
+        self._publish_run_locked()
 
     def _record_stream_delta(self, delta: str) -> None:
         if not delta:
@@ -1270,20 +1347,33 @@ class ProgressEmitter:
     def _flush_state_locked(self) -> None:
         if self.live_state_path is None or not self._state:
             return
-        try:
-            self.live_state_path.parent.mkdir(parents=True, exist_ok=True)
-            self._state["updated_at"] = utc_now_iso()
-            tmp = self.live_state_path.with_suffix(".json.tmp")
-            tmp.write_text(json.dumps(self._state, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
-            tmp.replace(self.live_state_path)
-        except Exception:
-            pass
+        self._state["updated_at"] = utc_now_iso()
+        for path in {self.live_state_path, self.legacy_live_state_path} - {None}:
+            try:
+                _atomic_write_json(path, self._state)
+            except OSError:
+                pass
+    def _publish_run_locked(self) -> None:
+        """Publish lifecycle changes; streaming updates stay in per-task files."""
+        if self.live_state_path is None or not self._state:
+            return
+        row = {key: self._state.get(key) for key in (
+            "repo", "slug", "conversation_id", "pid", "status", "round", "command",
+            "started_at", "updated_at", "session_id", "exit_code",
+        )}
+        row.update({
+            "live_state": str(self.live_state_path), "live_log": str(self.live_log_path),
+            "progress_log": str(self.progress_log_path),
+        })
+        _update_run_registry(row)
+        _write_last_run(row)
 
     def finalize_state(self, updates: dict[str, Any]) -> None:
         with self._lock:
             self._state.update(updates)
             self._state["active_tool"] = None
             self._flush_state_locked()
+            self._publish_run_locked()
 
     def _elapsed_tag(self) -> str:
         secs = max(0, int(time.monotonic() - self.t0))
@@ -1299,12 +1389,13 @@ class ProgressEmitter:
                     fh.flush()
             except OSError:
                 pass
-            try:
-                with self.live_log_path.open("a", encoding="utf-8") as fh:
-                    fh.write(line)
-                    fh.flush()
-            except OSError:
-                pass
+            for path in {self.live_log_path, self.legacy_live_log_path} - {None}:
+                try:
+                    with path.open("a", encoding="utf-8") as fh:
+                        fh.write(line)
+                        fh.flush()
+                except OSError:
+                    pass
             if self.emit_stderr:
                 try:
                     sys.stderr.write(line)
@@ -1318,8 +1409,11 @@ class ProgressEmitter:
             sid = event.get("id")
             if isinstance(sid, str) and sid:
                 with self._lock:
+                    first_session = not self._state.get("session_id")
                     self._state["session_id"] = sid
                     self._flush_state_locked()
+                    if first_session:
+                        self._publish_run_locked()
                 self.emit(f"session={sid}")
         elif ev_type == "turn_start":
             self.turn_num += 1
@@ -1897,12 +1991,12 @@ def _slug_session_file_path(repo: Path, slug: str) -> Path:
     return repo / ".ai" / "sessions" / f"{slug}.json"
 
 
-def _live_log_path(repo: Path) -> Path:
-    return repo / ".ai" / "pi_exec_live.log"
+def _live_log_path(repo: Path, slug: str | None = None) -> Path:
+    return repo / ".ai" / "live" / f"{slug}.log" if slug else repo / ".ai" / "pi_exec_live.log"
 
 
-def _live_state_path(repo: Path) -> Path:
-    return repo / ".ai" / "pi_exec_live_state.json"
+def _live_state_path(repo: Path, slug: str | None = None) -> Path:
+    return repo / ".ai" / "live" / f"{slug}.json" if slug else repo / ".ai" / "pi_exec_live_state.json"
 
 
 def _resolve_model_args(
@@ -2014,7 +2108,9 @@ def _execute_round(
     max_cost: float,
     emit_stderr_progress: bool,
     existing_state: dict[str, Any] | None,
+    conversation_id: str | None = None,
 ) -> int:
+    conversation_id = _resolve_conversation_id(conversation_id, existing_state)
     ai_gitignore = _ensure_ai_gitignore(repo)
     brief_stem = brief_file.with_suffix("")
     jsonl_path = Path(f"{brief_stem}.jsonl")
@@ -2026,8 +2122,8 @@ def _execute_round(
     fallback_path = Path(f"{brief_stem}.fallback")
     active_session_file = _active_session_file_path(repo)
     slug_session_file = _slug_session_file_path(repo, slug)
-    live_log_path = _live_log_path(repo)
-    live_state_path = _live_state_path(repo)
+    live_log_path = _live_log_path(repo, slug)
+    live_state_path = _live_state_path(repo, slug)
 
     for marker in (done_path, error_path, fallback_path):
         try:
@@ -2052,6 +2148,10 @@ def _execute_round(
         slug_session_file.resolve(),
         live_log_path.resolve(),
         live_state_path.resolve(),
+        _live_log_path(repo).resolve(),
+        _live_state_path(repo).resolve(),
+        live_state_path.with_name(f"{live_state_path.name}.{os.getpid()}.tmp").resolve(),
+        _live_state_path(repo).with_name(f"pi_exec_live_state.json.{os.getpid()}.tmp").resolve(),
     }
 
     git_ok_before, snap_before = snapshot_git_state(repo)
@@ -2103,6 +2203,7 @@ def _execute_round(
         "version": 1,
         "repo": str(repo),
         "slug": slug,
+        "conversation_id": conversation_id,
         "round": round_num,
         "command": command,
         "brief_file": str(brief_file),
@@ -2160,20 +2261,6 @@ def _execute_round(
         live_state_path=live_state_path,
         repo=repo,
         initial_state=initial_live_state,
-    )
-    _write_last_run(
-        {
-            "repo": str(repo),
-            "slug": slug,
-            "round": round_num,
-            "command": command,
-            "live_log": str(live_log_path),
-            "live_state": str(live_state_path),
-            "progress_log": str(progress_log_path),
-            "started_at": started_at,
-            "updated_at": started_at,
-            "status": "running",
-        }
     )
     progress.emit(
         f"{command} r{round_num} | slug={slug} | locked={locked_provider}/{locked_model}:{locked_effort} | brief={brief_file.name}"
@@ -2286,23 +2373,6 @@ def _execute_round(
         f"tool_files={len(parsed['tool_touched_paths'])}{head_note} tokens={total_toks} cost=${total_cost:.4f}"
     )
 
-    _write_last_run(
-        {
-            "repo": str(repo),
-            "slug": slug,
-            "round": round_num,
-            "command": command,
-            "session_id": effective_session_id,
-            "live_log": str(live_log_path),
-            "live_state": str(live_state_path),
-            "progress_log": str(progress_log_path),
-            "started_at": started_at,
-            "updated_at": finished_at,
-            "status": status,
-            "exit_code": exit_code,
-        }
-    )
-
     artifacts = {
         "jsonl": str(jsonl_path),
         "last_md": str(last_md_path),
@@ -2349,6 +2419,7 @@ def _execute_round(
 
     round_record = {
         "round": round_num,
+        "conversation_id": conversation_id,
         "command": command,
         "slug": slug,
         "brief_file": str(brief_file),
@@ -2414,9 +2485,9 @@ def _execute_round(
             "updated_at": finished_at,
             "rounds": [round_record],
         }
-    serialized_state = json.dumps(new_state, ensure_ascii=False, indent=2) + "\n"
-    slug_session_file.write_text(serialized_state, encoding="utf-8")
-    active_session_file.write_text(serialized_state, encoding="utf-8")
+    new_state["conversation_id"] = conversation_id
+    _atomic_write_json(slug_session_file, new_state)
+    _atomic_write_json(active_session_file, new_state)
 
     last_preview = parsed["last_text"][:300]
     if len(parsed["last_text"]) > 300:
@@ -2425,6 +2496,7 @@ def _execute_round(
     summary = {
         "ok": exit_code == 0,
         "status": status,
+        "conversation_id": conversation_id,
         "exit_code": exit_code,
         "command": command,
         "slug": slug,
@@ -2571,6 +2643,7 @@ def cmd_start(args: argparse.Namespace) -> int:
         max_cost=float(args.max_cost),
         emit_stderr_progress=not bool(args.quiet),
         existing_state=None,
+        conversation_id=getattr(args, "conversation_id", None),
     )
 
 
@@ -2772,11 +2845,15 @@ def cmd_resume(args: argparse.Namespace) -> int:
         max_cost=float(args.max_cost),
         emit_stderr_progress=not bool(args.quiet),
         existing_state=state,
+        conversation_id=getattr(args, "conversation_id", None),
     )
 
 
 def _resolve_tail_target(repo: Path, slug: str | None) -> Path | None:
     if slug:
+        live = _live_log_path(repo, slug)
+        if live.is_file():
+            return live
         sf = _slug_session_file_path(repo, slug)
         if sf.is_file():
             try:
@@ -2810,7 +2887,7 @@ def cmd_tail(args: argparse.Namespace) -> int:
         if not args.follow:
             sys.stderr.write(f"No progress log found in {repo / '.ai'}\n")
             return 2
-        target = _live_log_path(repo)
+        target = _live_log_path(repo, args.slug)
         sys.stderr.write(f"Waiting for {target} ...\n")
         sys.stderr.flush()
         try:
@@ -3021,6 +3098,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_start.add_argument("--repo", required=True, help="Target repository directory.")
     p_start.add_argument("--brief-file", required=True, help="Path to markdown brief file.")
     p_start.add_argument("--slug", default=None, help="Explicit task slug for isolated session tracking.")
+    p_start.add_argument("--conversation-id", default=None, help="Antigravity conversation ID (falls back to ANTIGRAVITY_CONVERSATION_ID or PI_EXEC_CONVERSATION_ID).")
     p_start.add_argument("--provider", default=None, help="Explicit provider override.")
     p_start.add_argument("--model", default=None, help="Model ID/pattern (default: PI_EXEC_DEFAULT_MODEL, Pi defaultModel, or first available).")
     p_start.add_argument("--effort", default=None, help="Thinking effort level (default: PI_EXEC_DEFAULT_EFFORT, 'low' for thinking models, else 'off').")
@@ -3049,6 +3127,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_resume.add_argument("--repo", required=True, help="Target repository directory.")
     p_resume.add_argument("--brief-file", required=True, help="Path to next-round markdown brief file.")
     p_resume.add_argument("--slug", default=None, help="Task slug to resume from `.ai/sessions/<slug>.json`.")
+    p_resume.add_argument("--conversation-id", default=None, help="Conversation ID (environment fallback, then saved session binding).")
     p_resume.add_argument("--session-id", default=None, help="Explicit session ID to resume.")
     p_resume.add_argument("--last", action="store_true", help="Resume the most recent Pi session (--continue).")
     p_resume.add_argument("--provider", default=None, help="Must match locked provider if specified.")

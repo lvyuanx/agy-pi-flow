@@ -387,6 +387,217 @@ class BoardTests(unittest.TestCase):
         self.assertEqual(hist_payload["speed"], {"tokens_per_sec": 30.5, "mode": "avg", "gen_duration_sec": 4.0})
 
 
+class RoutingTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        root = Path(self.tmp.name).resolve()
+        self.repo = root / "one"
+        self.other = root / "two"
+        self.cache = root / "cache"
+        for repo in (self.repo, self.other):
+            (repo / ".ai" / "live").mkdir(parents=True)
+            (repo / ".ai" / "sessions").mkdir()
+        self.cache.mkdir()
+        self.addCleanup(patch.stopall)
+        patch.object(server, "_cache_root", return_value=self.cache).start()
+        self.now = server.time.time()
+        self.registry = {}
+        server._JSONL_CACHE.clear()
+
+    def write(self, path, data):
+        path.write_text(json.dumps(data), encoding="utf-8")
+
+    def live(self, repo, slug, **fields):
+        state = {"repo": str(repo), "slug": slug, "status": "running", "pid": os.getpid(),
+            "round": 1, "updated_at": self.now, **fields}
+        self.write(repo / ".ai" / "live" / f"{slug}.json", state)
+        return state
+
+    def register(self, repo, slug, **fields):
+        state = self.live(repo, slug, **fields)
+        self.registry[f"{repo}::{slug}"] = state
+        self.write(self.cache / "runs.json", self.registry)
+        return state
+
+    def payload(self, **args):
+        return server._build_monitor_payload(repo_arg=args.pop("repo", None),
+            slug_arg=args.pop("slug", None), auto_follow=args.pop("auto_follow", True), **args)
+
+    def test_same_repo_live_tasks_are_isolated_and_round_one_is_listed(self):
+        self.live(self.repo, "a", usage={"output": 10, "totalTokens": 10})
+        self.live(self.repo, "b", round=2, usage={"output": 20, "totalTokens": 20})
+        self.write(self.repo / ".ai" / "pi_exec_live_state.json", {"slug": "a", "round": 9, "status": "error"})
+        for slug, expected_round, tokens in (("a", 1, 10), ("b", 2, 20)):
+            state, rounds = server._build_chat_rounds(self.repo, slug)
+            self.assertEqual(state["slug"], slug)
+            self.assertEqual(state["round"], expected_round)
+            self.assertTrue(state["running"])
+            self.assertEqual(rounds[0]["usage"]["totalTokens"], tokens)
+        summary = server._collect_tasks(self.repo)
+        self.assertEqual({task["slug"] for task in summary["tasks"]}, {"a", "b"})
+        self.assertTrue(all(task["last_status"] == "running" for task in summary["tasks"]))
+        self.assertEqual(summary["grand_tokens"], 30)
+
+    def test_live_and_session_same_slug_do_not_duplicate_tasks(self):
+        self.live(self.repo, "a", round=2)
+        self.write(self.repo / ".ai" / "sessions" / "a.json", {"slug": "a", "rounds": [{"round": 1, "status": "ok"}]})
+        summary = server._collect_tasks(self.repo)
+        self.assertEqual(summary["tasks_count"], 1)
+        self.assertEqual(summary["tasks"][0]["rounds_count"], 2)
+        self.assertEqual(summary["tasks"][0]["last_status"], "running")
+
+    def test_unpinned_repo_selects_newest_living_running_task(self):
+        self.live(self.repo, "alive", updated_at=self.now - 10)
+        self.live(self.repo, "done", status="ok", updated_at=self.now)
+        self.live(self.repo, "dead", pid=123456789, updated_at=self.now + 10)
+        self.assertEqual(server._build_chat_rounds(self.repo, None)[0]["slug"], "alive")
+        self.live(self.repo, "alive", status="ok", updated_at=self.now - 10)
+        state, _ = server._build_chat_rounds(self.repo, None)
+        self.assertEqual(state["slug"], "dead")
+        self.assertEqual(state["status"], "interrupted")
+
+    def test_explicit_pair_beats_other_conversation_and_last_run(self):
+        self.register(self.repo, "a", conversation_id="first")
+        other = self.register(self.other, "b", conversation_id="second", updated_at=self.now + 20)
+        self.write(self.cache / "last_run.json", other)
+        payload = self.payload(repo=str(self.repo), slug="a", conversation_id="second")
+        self.assertEqual((payload["repo"], payload["slug"]), (str(self.repo), "a"))
+        self.assertTrue(payload["pinned_repo"])
+        self.assertTrue(payload["pinned_slug"])
+        self.assertFalse(payload["switched_repo"])
+        self.assertEqual({row["repo"] for row in payload["active_runs"]}, {str(self.repo), str(self.other)})
+
+    def test_conversation_binding_prefers_running_then_latest_and_respects_constraints(self):
+        self.register(self.repo, "old", conversation_id="chat", updated_at=self.now - 20)
+        self.register(self.repo, "new", conversation_id="chat", updated_at=self.now - 10)
+        self.register(self.other, "done", conversation_id="chat", status="ok", updated_at=self.now)
+        payload = self.payload(conversation_id="chat")
+        self.assertEqual((payload["repo"], payload["slug"]), (str(self.repo), "new"))
+        self.assertTrue(payload["pinned_conversation"])
+        self.assertEqual(payload["conversation_id"], "chat")
+        constrained = self.payload(repo=str(self.other), conversation_id="chat")
+        self.assertEqual(constrained["slug"], "done")
+        self.assertTrue(constrained["pinned_repo"])
+        by_slug = self.payload(slug="old", conversation_id="chat")
+        self.assertEqual(by_slug["slug"], "old")
+
+    def test_unknown_conversation_never_falls_back_to_last_run(self):
+        latest = self.register(self.other, "other", conversation_id="known")
+        self.write(self.cache / "last_run.json", latest)
+        payload = self.payload(conversation_id="missing")
+        self.assertFalse(payload["has_data"])
+        self.assertIsNone(payload["repo"])
+        self.assertEqual(payload["rounds"], [])
+        self.assertTrue(payload["pinned_conversation"])
+        constrained = self.payload(repo=str(self.repo), conversation_id="known")
+        self.assertFalse(constrained["has_data"])
+        self.assertEqual(constrained["repo"], str(self.repo))
+
+    def test_repo_only_is_pinned_and_selects_running_slug_inside_repo(self):
+        self.register(self.repo, "a", updated_at=self.now - 10)
+        self.register(self.repo, "b", updated_at=self.now - 5)
+        latest = self.register(self.other, "other", updated_at=self.now)
+        self.write(self.cache / "last_run.json", latest)
+        payload = self.payload(repo=str(self.repo), auto_follow=False)
+        self.assertEqual((payload["repo"], payload["slug"]), (str(self.repo), "b"))
+        self.assertTrue(payload["pinned_repo"])
+        self.assertFalse(payload["pinned_slug"])
+
+    def test_follow_switches_repo_without_pin_and_explicit_lock_stays(self):
+        self.register(self.repo, "a", updated_at=self.now - 10)
+        self.register(self.other, "b", updated_at=self.now)
+        following = self.payload(repo=str(self.repo), slug="a", auto_follow=True)
+        self.assertEqual((following["repo"], following["slug"]), (str(self.other), "b"))
+        self.assertTrue(following["switched_repo"])
+        self.assertFalse(following["pinned_repo"])
+        self.assertFalse(following["pinned_slug"])
+        same = self.payload(repo=str(self.other), slug="b", auto_follow=True)
+        self.assertFalse(same["switched_repo"])
+        locked = self.payload(repo=str(self.repo), slug="a", auto_follow=False)
+        self.assertEqual((locked["repo"], locked["slug"]), (str(self.repo), "a"))
+        self.assertTrue(locked["pinned_repo"])
+        self.assertTrue(locked["pinned_slug"])
+        self.assertFalse(locked["switched_repo"])
+
+    def test_follow_falls_back_to_requested_repo_when_last_run_missing_or_invalid(self):
+        self.live(self.repo, "a")
+        for last_run in (None, {"repo": str(self.cache / "missing"), "slug": "wrong"}, {"repo": 123}):
+            if last_run is not None:
+                self.write(self.cache / "last_run.json", last_run)
+            payload = self.payload(repo=str(self.repo), slug="a", auto_follow=True)
+            self.assertEqual((payload["repo"], payload["slug"]), (str(self.repo), "a"))
+            self.assertFalse(payload["switched_repo"])
+            self.assertFalse(payload["pinned_repo"])
+        self.live(self.other, "b")
+        self.write(self.cache / "last_run.json", {"repo": str(self.other), "slug": "b"})
+        payload = self.payload(repo=str(self.repo), slug="a", auto_follow=True)
+        self.assertEqual((payload["repo"], payload["slug"]), (str(self.other), "b"))
+        self.assertTrue(payload["switched_repo"])
+
+    def test_follow_order_is_stable_across_streaming_live_updates(self):
+        self.register(self.repo, "a", updated_at=self.now - 10)
+        self.register(self.other, "b", updated_at=self.now)
+        for index in range(3):
+            self.live(self.repo, "a", updated_at=self.now + index + 1)
+            payload = self.payload(auto_follow=True)
+            self.assertEqual((payload["repo"], payload["slug"]), (str(self.other), "b"))
+
+    def test_auto_follow_prefers_live_registry_then_legacy_last_run(self):
+        self.register(self.repo, "alive", updated_at=self.now - 10)
+        last = self.register(self.other, "dead", pid=123456789, updated_at=self.now)
+        self.write(self.cache / "last_run.json", last)
+        payload = self.payload()
+        self.assertEqual((payload["repo"], payload["slug"]), (str(self.repo), "alive"))
+        self.assertFalse(payload["pinned_repo"])
+        self.assertFalse(payload["pinned_slug"])
+        (self.cache / "runs.json").unlink()
+        fallback = self.payload()
+        self.assertEqual((fallback["repo"], fallback["slug"]), (str(self.other), "dead"))
+
+    def test_registry_uses_authoritative_live_status_pid_and_recent_activity(self):
+        self.register(self.repo, "stale", updated_at=self.now - 90000)
+        self.live(self.repo, "stale", status="ok", updated_at=self.now - 90000)
+        self.register(self.repo, "old-running", updated_at=self.now - 90000)
+        self.register(self.other, "dead", pid=123456789)
+        self.register(self.other, "recent", status="ok")
+        rows = {row["slug"]: row for row in server._collect_active_runs()}
+        self.assertEqual(set(rows), {"old-running", "dead", "recent"})
+        self.assertTrue(rows["old-running"]["running"])
+        self.assertFalse(rows["dead"]["running"])
+        self.assertEqual(rows["dead"]["status"], "interrupted")
+
+    def test_legacy_live_and_session_fallback_only_match_selected_slug(self):
+        self.write(self.repo / ".ai" / "pi_exec_live_state.json", {"slug": "legacy", "round": 2,
+            "status": "running", "pid": os.getpid()})
+        self.write(self.repo / ".ai" / "pi_exec_session.json", {"slug": "legacy", "rounds": [{"round": 1, "status": "ok"}]})
+        state, rounds = server._build_chat_rounds(self.repo, "legacy")
+        self.assertTrue(state["running"])
+        self.assertEqual([row["round"] for row in rounds], [1, 2])
+        self.assertEqual(server._build_chat_rounds(self.repo, "missing"), (None, []))
+        self.assertEqual(server._collect_tasks(self.repo)["tasks_count"], 1)
+        (self.repo / ".ai" / "pi_exec_live_state.json").unlink()
+        self.assertEqual(server._build_chat_rounds(self.repo, None)[0]["slug"], "legacy")
+
+    def test_corrupt_registry_and_live_files_are_safe_and_do_not_leak_legacy(self):
+        (self.cache / "runs.json").write_text("{broken", encoding="utf-8")
+        self.assertEqual(server._collect_active_runs(), [])
+        self.write(self.repo / ".ai" / "pi_exec_live_state.json", {"slug": "a", "round": 99, "status": "ok"})
+        (self.repo / ".ai" / "live" / "a.json").write_text("{broken", encoding="utf-8")
+        self.assertEqual(server._build_chat_rounds(self.repo, "a"), (None, []))
+        self.assertEqual(server._build_chat_rounds(self.repo, "../escape"), (None, []))
+
+    def test_open_and_poll_accept_conversation_and_publish_schema(self):
+        self.register(self.repo, "a", conversation_id="chat")
+        for tool in (server.tool_open_pi_board, server.tool_poll_pi_progress):
+            payload = tool({"conversation_id": "chat"})["structuredContent"]
+            self.assertEqual((payload["repo"], payload["slug"]), (str(self.repo), "a"))
+            self.assertTrue(payload["pinned_conversation"])
+        for spec in server.TOOLS_SPEC:
+            if spec["name"] in ("open_pi_board", "poll_pi_progress"):
+                self.assertEqual(spec["inputSchema"]["properties"]["conversation_id"]["type"], "string")
+
+
 class MCPStdioTests(unittest.TestCase):
     def test_initialize_list_and_read_built_board(self):
         requests = [

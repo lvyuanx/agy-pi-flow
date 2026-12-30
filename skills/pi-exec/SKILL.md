@@ -39,11 +39,11 @@ description: >-
   - **模型/强度漂移拦截（退出码 `5` / `status: "model_mismatch"`）**：立即停止，向用户汇报期望值与实际生效值（或无 assistant 回合异常），**严禁继续盲目派发或擅自换模型**。
 - **目录与按任务隔离的会话锁定**：
   - 所有任务简报与编排产物落盘在 `<repo>/.ai/` 下；脚本首次创建 `.ai/` 时自动写入 `<repo>/.ai/.gitignore`（`*`），在不触碰仓库根 `.gitignore` 的前提下杜绝日志污染 `git status`。
-  - 会话按 `slug` 隔离保存在 `<repo>/.ai/sessions/<slug>.json`，同时更新 `<repo>/.ai/pi_exec_session.json` 与 `~/.cache/pi-exec/last_run.json`。
+  - 会话按 `slug` 隔离保存在 `<repo>/.ai/sessions/<slug>.json`，实时状态与日志分别保存在 `<repo>/.ai/live/<slug>.json` / `<slug>.log`；同时更新旧会话指针、实时文件兼容镜像和 `~/.cache/pi-exec/last_run.json`。多会话活跃任务统一登记在带文件锁的 `~/.cache/pi-exec/runs.json`。
 
 ### 3. 实时进度可见性、侧边栏任务看板、双超时与熔断
 - **实时可见进度流与侧边栏任务看板**：
-  - `start`/`resume` 默认将单行精简进度实时 `flush` 到 `stderr`、`<brief_stem>.progress.log`、`<repo>/.ai/pi_exec_live.log`，并原子更新 `<repo>/.ai/pi_exec_live_state.json`，同时保持 `stdout` 为纯净紧凑 JSON。
+  - `start`/`resume` 默认将单行精简进度实时 `flush` 到 `stderr`、`<brief_stem>.progress.log`、`<repo>/.ai/live/<slug>.log`，并原子更新 `<repo>/.ai/live/<slug>.json`；旧 `pi_exec_live.log` / `pi_exec_live_state.json` 继续作为兼容镜像，同时保持 `stdout` 为纯净紧凑 JSON。
   - 派发 `start`/`resume` 后调用一次本插件提供的 `open_pi_board(repo="<repo>", slug="<slug>")`（server 名 `agy-pi-flow_board`），自动在右侧边栏打开或刷新 **Agy Pi Flow** 任务看板（前端通过 App-Only 工具零 LLM Token 增量轮询进度）；用户也可随时从侧边栏 `+` 菜单或左侧导航栏打开。
   - 终端场景也可直接运行 `pi-exec tail -f`（免传 `--repo`，跨仓库自动跟进）实时查看。
 - **双超时 + 预算熔断**：
@@ -90,6 +90,7 @@ PI_EXEC="$(command -v pi-exec || echo "python3 $HOME/.gemini/config/plugins/agy-
 $PI_EXEC start \
   --repo "<repo>" \
   --brief-file "<repo>/.ai/pi_task_<slug>_r1.md" \
+  --slug "<slug>" \
   --provider "<provider>" \
   --model "<model>" \
   --effort "<effort>" \
@@ -99,10 +100,11 @@ $PI_EXEC start \
   --max-turns 40
 ```
 - 只读调研/代码审查任务使用 `--sandbox read-only`（自动映射为 `--tools read,grep,find,ls`）；纯本地编码/审查且无需 MCP 工具时可附加 `--no-mcp` 降低启动耗时与系统提示词 Token 开销。
-- 若 `agy-pi-flow_board` MCP 工具可用，派发后台命令后立即调用一次 `open_pi_board(repo="<repo>", slug="<slug>")` 自动弹出/刷新侧边栏任务看板（调用完毕后立刻停止调用其他工具等待后台任务完成通知）。
+- 多会话并发时，为每个独立任务指定不同 `--slug "<slug>"`；优先从当前上下文 `<user_information>` 中的 `Conversation ID` 获取会话 ID，并传入 `--conversation-id "<conversation_id>"` 和 `open_pi_board(repo="<repo>", slug="<slug>", conversation_id="<conversation_id>")`。未传时依次读取 `ANTIGRAVITY_CONVERSATION_ID`、`PI_EXEC_CONVERSATION_ID`；`resume` 最后回退到保存的绑定。
+- 若 `agy-pi-flow_board` MCP 工具可用，派发后台命令后立即调用一次 `open_pi_board(repo="<repo>", slug="<slug>", conversation_id="<conversation_id>")` 精确绑定并弹出/刷新当前任务看板；未知会话 ID 时省略 `conversation_id`，仍传入 `repo` 和 `slug`，避免其他会话抢走路由（调用完毕后立刻停止调用其他工具等待后台任务完成通知）。
 
 ### Step 4：中途进度播报、证据审查与循环返工（`resume`）
-1. **若收到“仍在运行”提醒**：执行一次 `$PI_EXEC tail --repo "<repo>" -n 8`，向用户简短播报当前阶段后继续等待完成通知。
+1. **若收到“仍在运行”提醒**：执行一次 `$PI_EXEC tail --repo "<repo>" --slug "<slug>" -n 8`，优先读取该任务隔离日志，向用户简短播报当前阶段后继续等待完成通知。
 2. **收到完成通知后**：
    - 退出码 `4`（`fallback`）：**立即停止**，汇报限流/配额阻塞，严禁换模型。
    - 退出码 `5`（`model_mismatch`）或 `model_confirmed != true`：**立即停止**，汇报漂移详情。
@@ -113,10 +115,12 @@ $PI_EXEC start \
    $PI_EXEC resume \
      --repo "<repo>" \
      --brief-file "<repo>/.ai/pi_task_<slug>_r<N+1>.md" \
+     --slug "<slug>" \
      --timeout 900 \
      --idle-timeout 180 \
      --max-turns 40
    ```
+   多会话返工继续使用同一 `slug`；已知当前宿主会话 ID 时附加 `--conversation-id "<conversation_id>"`。派发后再次调用 `open_pi_board(repo="<repo>", slug="<slug>", conversation_id="<conversation_id>")`（未知 ID 时省略该参数），保持看板与此会话绑定。
 
 ### Step 5：最终 4 项简洁汇报
 验收通过后，向用户输出简洁清晰的 4 项汇报：
@@ -131,8 +135,8 @@ $PI_EXEC start \
 
 - `models [--refresh]`：列出可用模型（5 分钟本地缓存，随 `models.json` 变更自动失效）。
 - `parse --raw "<参数>" [--refresh-models]`：解析并校验调用参数。
-- `start --repo <dir> --brief-file <md> [--slug <slug>] [--provider <p>] [--model <m>] [--effort <e>] [--sandbox workspace-write|read-only] [--tools <list>] [--approve|--no-approve] [--no-mcp] [--session-id <id>] [--session-dir <dir>] [--timeout <sec>] [--idle-timeout <sec>] [--max-turns <N>] [--max-cost <USD>] [--quiet]`
-- `resume --repo <dir> --brief-file <md> [--slug <slug>] [--session-id <id>|--last] [--no-mcp|--with-mcp] ...`
+- `start --repo <dir> --brief-file <md> [--slug <slug>] [--conversation-id <id>] [--provider <p>] [--model <m>] [--effort <e>] [--sandbox workspace-write|read-only] [--tools <list>] [--approve|--no-approve] [--no-mcp] [--session-id <id>] [--session-dir <dir>] [--timeout <sec>] [--idle-timeout <sec>] [--max-turns <N>] [--max-cost <USD>] [--quiet]`
+- `resume --repo <dir> --brief-file <md> [--slug <slug>] [--conversation-id <id>] [--session-id <id>|--last] [--no-mcp|--with-mcp] ...`
 - `tail [--repo <dir>] [--slug <slug>] [-f|--follow] [-n <lines>]`：查看或实时跟踪进度（不传 `--repo` 自动跟踪最近一次运行并在切换仓库时自动跟进）。
 - `status [--repo <dir>] [--json]`：一屏汇总该仓库全部 `slug` 的轮次、状态、耗时、token 与总费用。
 - `clean [--repo <dir>] [--keep-days 7] [--dry-run]`：清理过期 `.jsonl` 原始日志，保留 `.last.md`、`.result.json` 与会话索引。

@@ -49,6 +49,10 @@ def _last_run_path() -> Path:
     return _cache_root() / "last_run.json"
 
 
+def _runs_path() -> Path:
+    return _cache_root() / "runs.json"
+
+
 def _read_json(path: Path) -> dict[str, Any] | None:
     if not path.is_file():
         return None
@@ -638,31 +642,101 @@ def _context_usage(latest: dict[str, Any]) -> dict[str, Any] | None:
     return {"used": used, "capacity": None, "percent": None}
 
 
+def _updated_epoch(record: dict[str, Any], fallback: float = 0.0) -> float:
+    value = record.get("updated_at") or record.get("started_at")
+    if isinstance(value, (int, float)):
+        return float(value)
+    if isinstance(value, str):
+        try:
+            return datetime.fromisoformat(value.replace("Z", "+00:00")).timestamp()
+        except ValueError:
+            pass
+    return fallback
+
+
+def _task_slug(value: Any) -> str | None:
+    if isinstance(value, str) and value and Path(value).name == value and value not in (".", ".."):
+        return value
+    return None
+
+
+def _live_states(repo: Path) -> dict[str, dict[str, Any]]:
+    """Per-task files are authoritative; the legacy mirror only fills missing slugs."""
+    states: dict[str, dict[str, Any]] = {}
+    for path in sorted((repo / ".ai" / "live").glob("*.json")):
+        state = _read_json(path)
+        if state and _task_slug(state.get("slug")) == path.stem:
+            states[path.stem] = state
+    legacy = _read_json(repo / ".ai" / "pi_exec_live_state.json")
+    if legacy and (slug := _task_slug(legacy.get("slug"))) and not (repo / ".ai" / "live" / f"{slug}.json").is_file():
+        states.setdefault(slug, legacy)
+    return states
+
+
+def _select_live_state(repo: Path, slug: str | None) -> dict[str, Any] | None:
+    if slug:
+        if not _task_slug(slug):
+            return None
+        path = repo / ".ai" / "live" / f"{slug}.json"
+        state = _read_json(path)
+        if path.is_file():
+            return state if state and state.get("slug") == slug else None
+        legacy = _read_json(repo / ".ai" / "pi_exec_live_state.json")
+        return legacy if legacy and legacy.get("slug") == slug else None
+    states = _live_states(repo)
+    def priority(state: dict[str, Any]) -> tuple[bool, float]:
+        path = repo / ".ai" / "live" / f"{state['slug']}.json"
+        if not path.is_file():
+            path = repo / ".ai" / "pi_exec_live_state.json"
+        try:
+            modified = path.stat().st_mtime
+        except OSError:
+            modified = 0.0
+        return state.get("status") == "running" and _pid_alive(state.get("pid")) is True, _updated_epoch(state, modified)
+    return max(states.values(), key=priority) if states else None
+
+
+def _registered_runs() -> list[dict[str, Any]]:
+    runs = []
+    for record in (_read_json(_runs_path()) or {}).values():
+        if not isinstance(record, dict) or not isinstance(record.get("repo"), str):
+            continue
+        slug = _task_slug(record.get("slug"))
+        repo = Path(record["repo"]).expanduser().resolve()
+        if not slug or not repo.is_dir():
+            continue
+        live = _select_live_state(repo, slug)
+        merged = {**record, **(live or {}), "repo": str(repo), "slug": slug}
+        running = merged.get("status") == "running" and _pid_alive(merged.get("pid")) is True
+        status = "interrupted" if merged.get("status") == "running" and not running else merged.get("status")
+        runs.append({"repo": str(repo), "slug": slug, "round": merged.get("round") or 1,
+            "status": status, "running": running, "conversation_id": merged.get("conversation_id"),
+            # Routing order follows lifecycle publication, not token arrival order.
+            "updated_at": record.get("updated_at") or merged.get("updated_at") or merged.get("started_at")})
+    return sorted(runs, key=lambda row: (row["running"], _updated_epoch(row)), reverse=True)
+
+
+def _collect_active_runs() -> list[dict[str, Any]]:
+    cutoff = time.time() - 86400
+    return [row for row in _registered_runs() if row["running"] or _updated_epoch(row) >= cutoff]
+
+
 def _collect_tasks(repo: Path) -> dict[str, Any]:
-    sessions_dir = repo / ".ai" / "sessions"
-    files: list[Path] = []
-    if sessions_dir.is_dir():
-        files = sorted(sessions_dir.glob("*.json"), key=lambda p: p.stat().st_mtime, reverse=True)
-    else:
-        active = repo / ".ai" / "pi_exec_session.json"
-        if active.is_file():
-            files = [active]
+    states: dict[str, dict[str, Any]] = {}
+    for path in sorted((repo / ".ai" / "sessions").glob("*.json")):
+        state = _read_json(path)
+        if state and (slug := _task_slug(state.get("slug") or path.stem)):
+            states[slug] = state
+    active = _read_json(repo / ".ai" / "pi_exec_session.json")
+    if active and (slug := _task_slug(active.get("slug"))):
+        states.setdefault(slug, active)
+    for slug, state in _live_states(repo).items():
+        states[slug] = {**states.get(slug, {}), **state}
 
     tasks: list[dict[str, Any]] = []
     grand_tokens = 0
     grand_cost = 0.0
-    seen: set[str] = set()
-    live = _read_json(repo / ".ai" / "pi_exec_live_state.json")
-    if live and live.get("slug"):
-        files.append(repo / ".ai" / "pi_exec_live_state.json")
-    for sf in files:
-        st = _read_json(sf)
-        if not st:
-            continue
-        slug = str(st.get("slug") or sf.stem)
-        if slug in seen:
-            continue
-        seen.add(slug)
+    for slug, st in sorted(states.items(), key=lambda item: _updated_epoch(item[1]), reverse=True):
         _, rounds = _build_chat_rounds(repo, slug)
         usage = _sum_usage([r["usage"] for r in rounds])
         last_r = rounds[-1] if rounds else {}
@@ -671,14 +745,13 @@ def _collect_tasks(repo: Path) -> dict[str, Any]:
         tot_cost = usage["cost"]
         grand_tokens += tot_toks
         grand_cost = round(grand_cost + tot_cost, 6)
+        model_fields = {key: last_r.get(key) or st.get(key) for key in ("provider", "model", "effort")}
         tasks.append(
             {
-                "slug": str(st.get("slug") or sf.stem),
+                "slug": slug,
                 "session_id": st.get("session_id"),
-                "provider": st.get("provider"),
-                "model": st.get("model"),
-                "effort": st.get("effort"),
-                "locked": f"{st.get('provider')}/{st.get('model')}:{st.get('effort')}",
+                **model_fields,
+                "locked": f"{model_fields['provider']}/{model_fields['model']}:{model_fields['effort']}",
                 "rounds_count": len(rounds),
                 "last_status": last_r.get("status"),
                 "head_changed": any(bool(r.get("head_changed")) for r in rounds if isinstance(r, dict)),
@@ -713,8 +786,10 @@ def _safe_ai_file(repo: Path, path_str: Any) -> Path | None:
 
 def _build_chat_rounds(repo: Path, slug: str | None, *, full_steps: bool = False) -> tuple[dict[str, Any] | None, list[dict[str, Any]]]:
     """Build the full multi-round Pi Web conversation thread + latest state."""
-    live_state = _read_json(repo / ".ai" / "pi_exec_live_state.json")
-    live_matches = bool(live_state and (not slug or str(live_state.get("slug") or "") == slug))
+    if slug and not _task_slug(slug):
+        return None, []
+    live_state = _select_live_state(repo, slug)
+    live_matches = bool(live_state)
 
     eff_slug = slug or (str(live_state.get("slug") or "") if live_state else None)
     session_state: dict[str, Any] | None = None
@@ -963,6 +1038,7 @@ def _build_chat_rounds(repo: Path, slug: str | None, *, full_steps: bool = False
             "slug": eff_slug or "default",
             "session_id": (live_state.get("session_id") if live_matches and live_state else None)
             or (session_state.get("session_id") if session_state else None),
+            "conversation_id": (live_state or {}).get("conversation_id") or (session_state or {}).get("conversation_id"),
             "round": latest["round"],
             "status": latest["status"],
             "running": latest["running"],
@@ -1001,29 +1077,58 @@ def _build_monitor_payload(
     auto_follow: bool,
     pinned_repo: bool = False,
     pinned_slug: bool = False,
+    conversation_id: str | None = None,
 ) -> dict[str, Any]:
     last_run = _read_json(_last_run_path())
-    switched_repo = False
-
-    if auto_follow and last_run and last_run.get("repo"):
-        cand_repo = Path(str(last_run["repo"])).expanduser().resolve()
-        if cand_repo.is_dir():
-            if repo_arg and str(cand_repo) != str(Path(repo_arg).expanduser().resolve()):
-                switched_repo = True
-            repo = cand_repo
-            slug = str(last_run.get("slug") or "") or slug_arg
+    registered = _registered_runs()
+    cutoff = time.time() - 86400
+    active_runs = [row for row in registered if row["running"] or _updated_epoch(row) >= cutoff]
+    following = auto_follow and not conversation_id
+    pinned_repo = (pinned_repo or bool(repo_arg)) and not following
+    pinned_slug = (pinned_slug or bool(slug_arg)) and not following
+    pinned_conversation = bool(conversation_id)
+    slug = slug_arg
+    repo: Path | None = None
+    unresolved_conversation = False
+    if following:
+        match = next((row for row in registered if row["running"]), None)
+        if match:
+            repo, slug = Path(match["repo"]), match["slug"]
         else:
-            repo, _ = _resolve_repo(repo_arg)
-            slug = slug_arg
-    else:
+            last_repo = (last_run or {}).get("repo")
+            if isinstance(last_repo, str) and last_repo and Path(last_repo).expanduser().is_dir():
+                repo = Path(last_repo).expanduser().resolve()
+                slug = str(last_run.get("slug") or "") or None
+            else:
+                repo, _ = _resolve_repo(repo_arg)
+                slug = slug_arg
+    elif repo_arg and slug_arg:
         repo, _ = _resolve_repo(repo_arg)
-        slug = slug_arg
+    elif conversation_id:
+        requested_repo = str(Path(repo_arg).expanduser().resolve()) if repo_arg else None
+        match = next((row for row in registered if row.get("conversation_id") == conversation_id
+            and (not requested_repo or row["repo"] == requested_repo)
+            and (not slug_arg or row["slug"] == slug_arg)), None)
+        if match:
+            repo, slug = Path(match["repo"]), match["slug"]
+        else:
+            repo = Path(requested_repo) if requested_repo and Path(requested_repo).is_dir() else None
+            unresolved_conversation = True
+    elif repo_arg:
+        repo, _ = _resolve_repo(repo_arg)
+    else:
+        repo, _ = _resolve_repo(None)
 
-    if repo is None:
+    switched_repo = bool(following and repo_arg and repo and
+                         str(Path(repo_arg).expanduser().resolve()) != str(repo))
+    if repo is None or unresolved_conversation:
         return {
             "has_data": False,
-            "repo": None,
+            "repo": str(repo) if repo else None,
             "slug": slug_arg,
+            "conversation_id": conversation_id,
+            "pinned_conversation": pinned_conversation,
+            "active_runs": active_runs,
             "pinned_repo": pinned_repo,
             "pinned_slug": pinned_slug,
             "switched_repo": False,
@@ -1041,6 +1146,9 @@ def _build_monitor_payload(
         "slug": (state or {}).get("slug") or slug,
         "pinned_repo": pinned_repo,
         "pinned_slug": pinned_slug,
+        "conversation_id": conversation_id or (state or {}).get("conversation_id"),
+        "pinned_conversation": pinned_conversation,
+        "active_runs": active_runs,
         "switched_repo": switched_repo,
         "state": state,
         "rounds": rounds,
@@ -1059,7 +1167,8 @@ def tool_open_pi_board(args: dict[str, Any]) -> dict[str, Any]:
     structured = _build_monitor_payload(
         repo_arg=repo_arg,
         slug_arg=slug_arg,
-        auto_follow=not bool(repo_arg or slug_arg),
+        auto_follow=not bool(repo_arg or slug_arg or args.get("conversation_id")),
+        conversation_id=args.get("conversation_id") if isinstance(args.get("conversation_id"), str) and args["conversation_id"].strip() else None,
         pinned_repo=bool(repo_arg),
         pinned_slug=bool(slug_arg),
     )
@@ -1080,6 +1189,7 @@ def tool_poll_pi_progress(args: dict[str, Any]) -> dict[str, Any]:
         repo_arg=repo_arg,
         slug_arg=slug_arg,
         auto_follow=auto_follow,
+        conversation_id=args.get("conversation_id") if isinstance(args.get("conversation_id"), str) and args["conversation_id"].strip() else None,
     )
     st = structured.get("state") or {}
     return {
@@ -1197,6 +1307,7 @@ TOOLS_SPEC: list[dict[str, Any]] = [
             "properties": {
                 "repo": {"type": "string", "description": "Optional repository path (defaults to most recent /pi-exec run)."},
                 "slug": {"type": "string", "description": "Optional task slug to focus on."},
+                "conversation_id": {"type": "string", "description": "Optional Antigravity conversation to bind to its task."},
             },
         },
         "_meta": {
@@ -1218,6 +1329,7 @@ TOOLS_SPEC: list[dict[str, Any]] = [
             "properties": {
                 "repo": {"type": "string"},
                 "slug": {"type": "string"},
+                "conversation_id": {"type": "string"},
                 "auto_follow_latest": {"type": "boolean"},
             },
         },

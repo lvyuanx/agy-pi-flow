@@ -92,6 +92,11 @@ interface TaskRow {
   total_cost?: number;
 }
 
+interface ActiveRunRow {
+  repo: string; slug: string; round: number; status: string; running: boolean;
+  conversation_id?: string | null; updated_at?: string | null;
+}
+
 interface MonitorPayload {
   task_usage?: Usage;
   repo_usage?: Usage;
@@ -101,6 +106,10 @@ interface MonitorPayload {
   repo?: string | null;
   slug?: string | null;
   pinned_slug?: boolean;
+  pinned_repo?: boolean;
+  pinned_conversation?: boolean;
+  conversation_id?: string | null;
+  active_runs?: ActiveRunRow[];
   switched_repo?: boolean;
   state?: {
     repo?: string;
@@ -204,6 +213,9 @@ const el = {
 
 let currentRepo: string | null = null;
 let currentSlug: string | null = null;
+let currentConversationId: string | null = null;
+let receivedToolTarget = false;
+let initTimer: number | null = null;
 let currentPayload: MonitorPayload | null = null;
 let activeView: 'chat' | 'files' = 'chat';
 let autoFollow = true;
@@ -1786,11 +1798,49 @@ function renderChrome(payload: MonitorPayload): void {
 
   // Populate task selector with status tags & unread markers
   el.taskSelect.innerHTML = '';
+  const running = [...new Map((payload.active_runs || []).filter(r => r.running)
+    .map(r => [taskKey(r.repo, r.slug), r])).values()];
+  const showRunning = running.length > 1 || running.some(r => r.repo !== currentRepo);
+  const otherRecent = [...new Map((payload.active_runs || [])
+    .filter(r => !r.running && r.repo !== currentRepo)
+    .map(r => [taskKey(r.repo, r.slug), r])).values()].slice(0, 8);
+  const grouped = showRunning || otherRecent.length > 0;
+  let taskOptions: HTMLElement = el.taskSelect;
+  if (showRunning) {
+    const liveGroup = document.createElement('optgroup');
+    liveGroup.label = '正在运行（全部会话）';
+    for (const r of running) {
+      const opt = document.createElement('option');
+      opt.value = taskKey(r.repo, r.slug);
+      opt.textContent = `● [${repoBasename(r.repo)}] ${r.slug} · r${r.round} [运行中]`;
+      liveGroup.appendChild(opt);
+    }
+    el.taskSelect.appendChild(liveGroup);
+  }
+  if (otherRecent.length) {
+    const recentGroup = document.createElement('optgroup');
+    recentGroup.label = '近期其他仓库';
+    for (const r of otherRecent) {
+      const opt = document.createElement('option');
+      const ti = formatTaskStatus(r.status);
+      opt.value = taskKey(r.repo, r.slug);
+      opt.textContent = `${ti.icon} [${repoBasename(r.repo)}] ${r.slug} · r${r.round} [${ti.label}]`;
+      recentGroup.appendChild(opt);
+    }
+    el.taskSelect.appendChild(recentGroup);
+  }
+  if (grouped) {
+    const localGroup = document.createElement('optgroup');
+    localGroup.label = '当前仓库任务';
+    el.taskSelect.appendChild(localGroup);
+    taskOptions = localGroup;
+  }
   if (tasks.length === 0) {
     const opt = document.createElement('option');
     opt.value = currentSlug || '';
     opt.textContent = currentSlug || 'Agy Pi Flow';
-    el.taskSelect.appendChild(opt);
+    opt.selected = true;
+    taskOptions.appendChild(opt);
   } else {
     let found = false;
     for (const t of tasks) {
@@ -1803,14 +1853,14 @@ function renderChrome(payload: MonitorPayload): void {
         opt.selected = true;
         found = true;
       }
-      el.taskSelect.appendChild(opt);
+      taskOptions.appendChild(opt);
     }
     if (!found && currentSlug) {
       const opt = document.createElement('option');
       opt.value = currentSlug;
       opt.textContent = `● ${currentSlug} · live [运行中]`;
       opt.selected = true;
-      el.taskSelect.prepend(opt);
+      taskOptions.prepend(opt);
     }
   }
 
@@ -1823,9 +1873,11 @@ function applyPayload(payload: MonitorPayload | undefined, force = false): void 
   currentPayload = payload;
   if (payload.repo !== undefined) currentRepo = payload.repo || null;
   if (payload.slug !== undefined) currentSlug = payload.slug || null;
-  if (payload.pinned_slug) {
+  if (payload.pinned_conversation && payload.conversation_id) currentConversationId = payload.conversation_id;
+  if (payload.pinned_slug || payload.pinned_repo || payload.pinned_conversation) {
     autoFollow = false;
     el.autoFollowBtn.classList.remove('on');
+    el.autoFollowBtn.setAttribute('aria-pressed', 'false');
   }
 
   // Cheap signature check to avoid unnecessary DOM rebuilds when idle
@@ -1845,12 +1897,14 @@ async function pollOnce(force = false, notify = false): Promise<void> {
   const repo = currentRepo;
   const slug = currentSlug;
   const follow = autoFollow;
-  const isCurrent = () => seq === pollSeq && repo === currentRepo && slug === currentSlug && follow === autoFollow;
+  const conversation = currentConversationId;
+  const isCurrent = () => seq === pollSeq && repo === currentRepo && slug === currentSlug && conversation === currentConversationId && follow === autoFollow;
   if (pollingTimer !== null) window.clearTimeout(pollingTimer);
   try {
     const res = await app.callServerTool({
       name: 'poll_pi_progress',
-      arguments: {repo: repo || undefined, slug: slug || undefined, auto_follow_latest: follow},
+      arguments: {repo: repo || undefined, slug: slug || undefined,
+        conversation_id: conversation || undefined, auto_follow_latest: follow},
     });
     if (!isCurrent()) return;
     const payload = res?.structuredContent as MonitorPayload | undefined;
@@ -1934,6 +1988,7 @@ document.addEventListener('keydown', (e) => {
 
 el.autoFollowBtn.addEventListener('click', () => {
   autoFollow = !autoFollow;
+  if (autoFollow) currentConversationId = null;
   el.autoFollowBtn.classList.toggle('on', autoFollow);
   el.autoFollowBtn.setAttribute('aria-pressed', autoFollow ? 'true' : 'false');
   showToast(autoFollow ? '已开启跨仓库自动跟随' : '已锁定当前任务');
@@ -1953,8 +2008,15 @@ el.taskSelect.addEventListener('change', () => {
   autoFollow = false;
   el.autoFollowBtn.classList.remove('on');
   el.autoFollowBtn.setAttribute('aria-pressed', 'false');
-  currentSlug = chosen;
-  unreadTasks.delete(taskKey(currentRepo, chosen));
+  const separator = chosen.lastIndexOf('::');
+  if (separator >= 0) {
+    currentRepo = chosen.slice(0, separator);
+    currentSlug = chosen.slice(separator + 2);
+  } else currentSlug = chosen;
+  currentConversationId = null;
+  receivedToolTarget = true;
+  cancelInitPoll();
+  unreadTasks.delete(taskKey());
   lastRenderSignature = '';
   void pollOnce(true);
 });
@@ -2147,11 +2209,30 @@ document.addEventListener('visibilitychange', () => {
 });
 
 // Register MCP Apps handlers BEFORE connect()
-app.ontoolinput = () => {};
+function cancelInitPoll(): void {
+  if (initTimer !== null) window.clearTimeout(initTimer);
+  initTimer = null;
+}
+
+app.ontoolinput = (params: any) => {
+  const args = params?.arguments ?? params;
+  if (!args || ![args.repo, args.slug, args.conversation_id].some(v => typeof v === 'string' && v)) return;
+  cancelInitPoll();
+  receivedToolTarget = true;
+  currentRepo = typeof args.repo === 'string' && args.repo ? args.repo.replace(/\/+$/, '') || '/' : null;
+  currentSlug = typeof args.slug === 'string' && args.slug ? args.slug : null;
+  currentConversationId = typeof args.conversation_id === 'string' && args.conversation_id ? args.conversation_id : null;
+  autoFollow = false;
+  el.autoFollowBtn.classList.remove('on');
+  el.autoFollowBtn.setAttribute('aria-pressed', 'false');
+  void pollOnce(true);
+};
 
 app.ontoolresult = (result: any) => {
+  cancelInitPoll();
   const payload = result?.structuredContent as MonitorPayload | undefined;
   if (payload) {
+    currentConversationId = payload.pinned_conversation ? payload.conversation_id || null : null;
     ++pollSeq;
     lastSuccessAt = Date.now();
     applyPayload(payload, true);
@@ -2174,9 +2255,12 @@ async function init(): Promise<void> {
   canMessage = Boolean(caps?.message);
   el.sendBtn.style.display = canMessage ? 'inline-flex' : 'none';
 
-  if (!currentPayload) {
-    await pollOnce(true);
-  } else {
+  if (!currentPayload && !receivedToolTarget) {
+    initTimer = window.setTimeout(() => {
+      initTimer = null;
+      if (!currentPayload && !receivedToolTarget) void pollOnce(true);
+    }, 120);
+  } else if (currentPayload) {
     scheduleNextPoll();
   }
   void checkPluginUpdate(false);

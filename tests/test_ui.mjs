@@ -99,22 +99,141 @@ function harness() {
   const document = {hidden: false, body: new Element('body'), activeElement: null, getElementById(id) {if (!elements.has(id)) elements.set(id, new Element()); return elements.get(id);},
     createElement: tag => new Element(tag), createTextNode: text => new TextNode(text), querySelectorAll: () => [], addEventListener() {}, getSelection: () => ({rangeCount: 0})};
   class App {
+    async connect() {}
+    getHostContext() {return {};}
+    getHostCapabilities() {return {};}
     callServerTool(args) {return new Promise((resolve, reject) => requests.push({args, resolve, reject}));}
     openLink(args) {links.push(args.url);}
   }
   let timer = 0;
   const context = vm.createContext({App, document, URL, console, Date, HTMLElement: Element, HTMLDetailsElement: Element, HTMLInputElement: Element, HTMLTextAreaElement: Element, Node: {ELEMENT_NODE: 1, TEXT_NODE: 3}, navigator: {clipboard: {writeText: async () => {}}},
     window: {getSelection: document.getSelection, requestAnimationFrame: fn => fn(), setTimeout(fn) {timers.set(++timer, fn); return timer;}, clearTimeout(id) {timers.delete(id);}}});
-  vm.runInContext(js + `\nglobalThis.api = {renderMarkdown, renderInlineMarkdown, highlightCodeLine, sanitizeHref, parseFileLinkTarget, encodeFileUri, renderStep, renderChat, renderChrome, renderRoundNav, wireProseInteractions, pollOnce, applySearchHighlights, openSearch, closeSearch, stepSearch, checkPluginUpdate, installPluginUpdate, renderUpdateBanner, app, el,
+  vm.runInContext(js + `\nglobalThis.api = {renderMarkdown, renderInlineMarkdown, highlightCodeLine, sanitizeHref, parseFileLinkTarget, encodeFileUri, renderStep, renderChat, renderChrome, renderRoundNav, wireProseInteractions, pollOnce, applySearchHighlights, openSearch, closeSearch, stepSearch, checkPluginUpdate, installPluginUpdate, renderUpdateBanner, init, applyPayload, app, el,
     select(repo, slug, follow = false) {currentRepo = repo; currentSlug = slug; autoFollow = follow;},
     setSearch(q) {searchQuery = q; el.searchInput.value = q;},
-    state() {return {currentRepo, currentSlug, currentPayload, pollSeq, lastSuccessAt, searchOpen, searchQuery, searchHits, searchIndex, unreadTasks: [...unreadTasks], updateInfo};}};`, context);
+    state() {return {currentRepo, currentSlug, currentConversationId, autoFollow, initTimer, currentPayload, pollSeq, lastSuccessAt, searchOpen, searchQuery, searchHits, searchIndex, unreadTasks: [...unreadTasks], updateInfo};}};`, context);
   return {api: context.api, context, requests, links, elements, timers};
 }
 const round = overrides => ({round: 1, status: 'ok', running: false, brief_title: 'Task', brief_summary: '', brief_full: '', model_display: 'PI', steps: [], messages_count: 0,
   turns_total: 1, tool_calls_count: 0, final_markdown: '', usage: {input: 1, output: 2, cacheRead: 3, cacheWrite: 0, cost: 0, totalTokens: 6}, ...overrides});
 const payload = (slug, extra = {}) => ({repo: '/repo', slug, state: {status: 'ok'}, rounds: [], ...extra});
 function all(node) {return [node, ...(node.children || []).flatMap(all)];}
+
+test('tool input alone binds normalized repo, slug and conversation without host result', async () => {
+  const {api, requests} = harness();
+  api.app.ontoolinput({arguments: {repo: '/repo///', slug: 'mine', conversation_id: 'chat'}});
+  assert.equal(requests.length, 1);
+  assert.equal(requests[0].args.arguments.repo, '/repo');
+  assert.equal(requests[0].args.arguments.slug, 'mine');
+  assert.equal(requests[0].args.arguments.conversation_id, 'chat');
+  assert.equal(requests[0].args.arguments.auto_follow_latest, false);
+  assert.equal(api.el.autoFollowBtn.getAttribute('aria-pressed'), 'false');
+  requests[0].resolve({structuredContent: payload('mine', {conversation_id: 'chat', pinned_conversation: true})});
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(api.state().currentPayload.slug, 'mine');
+  api.app.ontoolinput({conversation_id: 'other-chat'});
+  assert.equal(requests[1].args.arguments.repo, undefined);
+  assert.equal(requests[1].args.arguments.slug, undefined);
+  assert.equal(requests[1].args.arguments.conversation_id, 'other-chat');
+});
+
+test('init delays empty polling and host input or result cancels fallback', async () => {
+  for (const event of ['input', 'result', 'empty']) {
+    const {api, requests, timers} = harness();
+    await api.init();
+    assert.equal(requests.filter(r => r.args.name === 'poll_pi_progress').length, 0);
+    const id = api.state().initTimer;
+    assert.ok(timers.has(id));
+    const fallback = timers.get(id);
+    if (event === 'input') api.app.ontoolinput({repo: '/repo', slug: 'mine'});
+    else if (event === 'result') api.app.ontoolresult({structuredContent: payload('mine')});
+    else {api.app.ontoolinput({arguments: {}}); timers.delete(id); fallback();}
+    assert.equal(timers.has(id), false);
+    if (event !== 'empty') fallback(); // Even an already queued callback cannot steal the target.
+    assert.equal(requests.filter(r => r.args.name === 'poll_pi_progress').length, event === 'result' ? 0 : 1);
+  }
+  const {api, requests} = harness();
+  api.app.ontoolinput({repo: '/repo', slug: 'early'});
+  await api.init();
+  assert.equal(api.state().initTimer, null);
+  assert.equal(requests.filter(r => r.args.name === 'poll_pi_progress').length, 1);
+});
+
+test('all pin flags disable follow and conversation is released on manual follow', () => {
+  for (const pin of ['pinned_repo', 'pinned_slug', 'pinned_conversation']) {
+    const {api, requests} = harness();
+    api.applyPayload(payload('mine', {[pin]: true, conversation_id: 'chat'}));
+    assert.equal(api.state().autoFollow, false);
+    assert.equal(api.el.autoFollowBtn.getAttribute('aria-pressed'), 'false');
+    assert.equal(api.el.autoFollowBtn.classList.contains('on'), false);
+    api.el.autoFollowBtn.dispatchEvent({type: 'click'});
+    assert.equal(api.state().currentConversationId, null);
+    assert.equal(requests[0].args.arguments.auto_follow_latest, true);
+    assert.equal(requests[0].args.arguments.repo, '/repo');
+    assert.equal(requests[0].args.arguments.slug, 'mine');
+  }
+});
+
+test('concurrent tasks group across repositories and switch both repo and slug', () => {
+  for (const runs of [
+    [{repo: '/other', slug: 'b', running: true, round: 2}],
+    [{repo: '/repo', slug: 'a', running: true, round: 1}, {repo: '/repo', slug: 'b', running: true, round: 2}],
+  ]) {
+    const {api, requests} = harness();
+    api.applyPayload(payload('a', {pinned_conversation: true, conversation_id: 'chat', active_runs: runs,
+      tasks_summary: {tasks_count: 1, grand_tokens: 0, grand_cost: 0, tasks: [{slug: 'a', rounds_count: 1, last_status: 'running'}]}}));
+    const groups = api.el.taskSelect.children;
+    assert.equal(groups.length, 2);
+    assert.equal(groups[0].tagName, 'OPTGROUP');
+    assert.equal(groups[0].label, '正在运行（全部会话）');
+    assert.equal(groups[1].label, '当前仓库任务');
+    const target = runs.at(-1);
+    api.el.taskSelect.value = `${target.repo}::${target.slug}`;
+    api.el.taskSelect.dispatchEvent({type: 'change'});
+    assert.equal(requests[0].args.arguments.repo, target.repo);
+    assert.equal(requests[0].args.arguments.slug, target.slug);
+    assert.equal(requests[0].args.arguments.conversation_id, undefined);
+    assert.equal(requests[0].args.arguments.auto_follow_latest, false);
+  }
+  const {api} = harness();
+  api.applyPayload(payload('a', {active_runs: [{repo: '/repo', slug: 'a', running: true, round: 1}]}));
+  assert.ok(api.el.taskSelect.children.every(n => n.tagName === 'OPTION'));
+});
+
+test('recent completed cross-repo tasks are deduplicated, capped and selectable', () => {
+  const {api, requests} = harness();
+  const recent = Array.from({length: 10}, (_, i) => ({repo: '/other', slug: `done-${i}`, round: 2, status: 'ok', running: false}));
+  api.applyPayload(payload('local', {active_runs: [recent[0], ...recent,
+    {repo: '/repo', slug: 'local-done', status: 'ok', running: false}]}));
+  const groups = api.el.taskSelect.children;
+  assert.equal(groups.length, 2);
+  assert.equal(groups[0].label, '近期其他仓库');
+  assert.equal(groups[1].label, '当前仓库任务');
+  assert.equal(groups[0].children.length, 8);
+  assert.equal(new Set(groups[0].children.map(n => n.value)).size, 8);
+  assert.match(groups[0].children[0].textContent, /\[other\] done-0 · r2/);
+  api.el.taskSelect.value = groups[0].children[0].value;
+  api.el.taskSelect.dispatchEvent({type: 'change'});
+  assert.equal(requests[0].args.arguments.repo, '/other');
+  assert.equal(requests[0].args.arguments.slug, 'done-0');
+  assert.equal(requests[0].args.arguments.auto_follow_latest, false);
+  api.applyPayload(payload('local', {active_runs: [recent[0], {repo: '/third', slug: 'live', round: 1, running: true}]}));
+  assert.deepEqual(api.el.taskSelect.children.map(n => n.label), ['正在运行（全部会话）', '近期其他仓库', '当前仓库任务']);
+  api.applyPayload(payload('local', {active_runs: [{repo: '/repo', slug: 'done', running: false}]}));
+  assert.ok(api.el.taskSelect.children.every(n => n.tagName === 'OPTION'));
+});
+
+test('new host results override manual selection and invalidate outstanding polls', async () => {
+  const {api, requests} = harness();
+  api.select('/repo', 'old');
+  api.el.taskSelect.value = '/other::manual';
+  api.el.taskSelect.dispatchEvent({type: 'change'});
+  api.app.ontoolresult({structuredContent: {...payload('new', {pinned_repo: true}), repo: '/new'}});
+  requests[0].resolve({structuredContent: {...payload('manual'), repo: '/other'}});
+  await Promise.resolve();
+  assert.equal(api.state().currentRepo, '/new');
+  assert.equal(api.state().currentSlug, 'new');
+});
 
 test('fences accept attributes, long delimiters, tildes and incomplete streams without hanging', () => {
   const {context} = harness();
