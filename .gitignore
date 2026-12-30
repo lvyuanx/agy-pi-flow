@@ -1,0 +1,12 @@
+.git/
+.ai/
+node_modules/
+__pycache__/
+*.py[cod]
+.DS_Store
+*.tmp
+*.log
+.env
+.env.*
+!.env.example
+.install-test/

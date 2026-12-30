@@ -1,0 +1,11 @@
+{
+  "name": "pi-exec-monitor",
+  "displayName": "Pi Exec Monitor",
+  "version": "1.0.0",
+  "description": "Real-time Antigravity side-pane and sidebar monitor for /pi-exec tasks: live tool execution timeline, token/cost telemetry, clickable changed files, and multi-round reports with zero LLM token polling.",
+  "suggestedPrompts": [
+    "打开 Pi Exec Monitor 侧边栏查看当前或最近的 Pi 执行进度",
+    "检查当前仓库所有 /pi-exec 任务的执行状态、轮次和费用汇总",
+    "在侧边栏实时监控下一个 /pi-exec 任务的工具调用与改动文件"
+  ]
+}
