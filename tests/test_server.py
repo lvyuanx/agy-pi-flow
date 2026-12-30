@@ -366,6 +366,26 @@ class BoardTests(unittest.TestCase):
         self.assertEqual(payload["repo_usage"], {"input": 17, "output": 9, "cacheRead": 3, "cacheWrite": 11, "totalTokens": 40, "cost": 0.3})
         self.assertEqual(payload["tasks_summary"]["tasks_count"], 2)
 
+    def test_speed_tracking_live_stale_and_completed_fallback(self):
+        # 1. Fresh live speed stays in live mode
+        self.parse([assistant("streaming", usage={"input": 10, "output": 120})])
+        self.live(speed={"tokens_per_sec": 30.5, "mode": "live", "gen_duration_sec": 3.2, "updated_epoch": server.time.time()})
+        payload = server._build_monitor_payload(repo_arg=str(self.repo), slug_arg="task", auto_follow=False)
+        self.assertEqual(payload["speed"], {"tokens_per_sec": 30.5, "mode": "live", "gen_duration_sec": 3.2})
+        self.assertEqual(payload["state"]["speed"], payload["speed"])
+
+        # 2. Stale live speed (>6s old) downgrades to avg mode
+        self.live(speed={"tokens_per_sec": 30.5, "mode": "live", "gen_duration_sec": 3.2, "updated_epoch": server.time.time() - 12.0})
+        stale_payload = server._build_monitor_payload(repo_arg=str(self.repo), slug_arg="task", auto_follow=False)
+        self.assertEqual(stale_payload["speed"]["mode"], "avg")
+        self.assertEqual(stale_payload["speed"]["tokens_per_sec"], 30.5)
+
+        # 3. Historical completed round without speed falls back to output / duration_sec
+        self.session([{"round": 1, "status": "ok", "duration_sec": 4.0, "usage": {"input": 50, "output": 122}}])
+        (self.ai / "pi_exec_live_state.json").unlink()
+        hist_payload = server._build_monitor_payload(repo_arg=str(self.repo), slug_arg="task", auto_follow=False)
+        self.assertEqual(hist_payload["speed"], {"tokens_per_sec": 30.5, "mode": "avg", "gen_duration_sec": 4.0})
+
 
 class MCPStdioTests(unittest.TestCase):
     def test_initialize_list_and_read_built_board(self):

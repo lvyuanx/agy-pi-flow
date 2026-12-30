@@ -578,6 +578,42 @@ def _sum_usage(usages: list[dict[str, Any]]) -> dict[str, Any]:
     return total
 
 
+def _resolve_speed(
+    source: dict[str, Any],
+    usage: dict[str, Any],
+    *,
+    is_live: bool = False,
+    duration_sec: Any = None,
+) -> dict[str, Any]:
+    raw_speed = source.get("speed") if isinstance(source.get("speed"), dict) else None
+    tps_val = raw_speed.get("tokens_per_sec") if raw_speed else source.get("tokens_per_sec")
+    gen_dur = raw_speed.get("gen_duration_sec") if raw_speed else source.get("gen_duration_sec")
+    if isinstance(tps_val, (int, float)) and not isinstance(tps_val, bool) and tps_val > 0:
+        mode = str((raw_speed or {}).get("mode") or "avg")
+        if not is_live:
+            mode = "avg"
+        elif mode == "live":
+            updated = (raw_speed or {}).get("updated_epoch")
+            if isinstance(updated, (int, float)) and (time.time() - float(updated)) > 6.0:
+                mode = "avg"
+        else:
+            mode = "avg"
+        return {
+            "tokens_per_sec": round(float(tps_val), 1),
+            "mode": mode,
+            "gen_duration_sec": round(float(gen_dur), 3) if isinstance(gen_dur, (int, float)) and gen_dur > 0 else None,
+        }
+    out_tok = int(usage.get("output") or 0)
+    denom = gen_dur if isinstance(gen_dur, (int, float)) and gen_dur > 0 else (duration_sec if isinstance(duration_sec, (int, float)) and duration_sec > 0 else None)
+    if out_tok > 0 and denom:
+        return {
+            "tokens_per_sec": round(out_tok / max(0.1, float(denom)), 1),
+            "mode": "avg",
+            "gen_duration_sec": round(float(denom), 3),
+        }
+    return {"tokens_per_sec": None, "mode": "idle", "gen_duration_sec": None}
+
+
 def _context_usage(latest: dict[str, Any]) -> dict[str, Any] | None:
     usage = latest.get("latest_request_usage")
     if not isinstance(usage, dict):
@@ -766,6 +802,14 @@ def _build_chat_rounds(repo: Path, slug: str | None, *, full_steps: bool = False
             final_md = (streaming_md or (parsed["final_markdown"] if parsed and parsed["final_markdown"] else last_md)).strip()
             model_id = r.get("observed_model") or locked_model
 
+            round_usage = {
+                "input": int(usage.get("input") or 0),
+                "output": int(usage.get("output") or 0),
+                "cacheWrite": int(usage.get("cacheWrite") or 0),
+                "cacheRead": int(usage.get("cacheRead") or 0),
+                "totalTokens": int(usage.get("totalTokens") or 0),
+                "cost": float(((usage.get("cost") or {}).get("total")) or 0.0),
+            }
             chat_rounds.append(
                 {
                     "round": rnum,
@@ -776,6 +820,7 @@ def _build_chat_rounds(repo: Path, slug: str | None, *, full_steps: bool = False
                     "finished_at": r.get("finished_at"),
                     "started_epoch": None,
                     "duration_sec": r.get("duration_sec"),
+                    "speed": _resolve_speed(r, round_usage, is_live=(r.get("status") == "running"), duration_sec=r.get("duration_sec")),
                     "brief_name": Path(str(r.get("brief_file") or "")).name,
                     "brief_title": brief_title,
                     "brief_summary": brief_summary,
@@ -798,14 +843,7 @@ def _build_chat_rounds(repo: Path, slug: str | None, *, full_steps: bool = False
                         if parsed is not None and r.get("stop_reason") == "stop" and r.get("process_exit_code") == 0
                         else (r.get("error_message") or (parsed["error_message"] if parsed else None))
                     ),
-                    "usage": {
-                        "input": int(usage.get("input") or 0),
-                        "output": int(usage.get("output") or 0),
-                        "cacheWrite": int(usage.get("cacheWrite") or 0),
-                        "cacheRead": int(usage.get("cacheRead") or 0),
-                        "totalTokens": int(usage.get("totalTokens") or 0),
-                        "cost": float(((usage.get("cost") or {}).get("total")) or 0.0),
-                    },
+                    "usage": round_usage,
                     "head_changed": bool(r.get("head_changed")),
                     "commits_created": r.get("commits_created") or [],
                     "files_changed": r.get("files_changed") or [],
@@ -846,6 +884,19 @@ def _build_chat_rounds(repo: Path, slug: str | None, *, full_steps: bool = False
                 live_md = _read_text_safe(last_p) if last_p else str(live_state.get("last_text_preview") or "")
             model_id = obs.get("model") or locked.get("model")
 
+            live_usage = {
+                "input": int(usage.get("input") or 0),
+                "output": int(usage.get("output") or 0),
+                "cacheWrite": int(usage.get("cacheWrite") or 0),
+                "cacheRead": int(usage.get("cacheRead") or 0),
+                "totalTokens": int(usage.get("totalTokens") or 0),
+                "cost": float(((usage.get("cost") or {}).get("total")) or 0.0),
+            }
+            live_elapsed = (
+                max(0.1, time.time() - float(live_state["started_epoch"]))
+                if live_running and isinstance(live_state.get("started_epoch"), (int, float))
+                else live_state.get("duration_sec")
+            )
             chat_rounds.append(
                 {
                     "round": lr_num,
@@ -856,6 +907,7 @@ def _build_chat_rounds(repo: Path, slug: str | None, *, full_steps: bool = False
                     "finished_at": None if live_running else live_state.get("updated_at"),
                     "started_epoch": live_state.get("started_epoch"),
                     "duration_sec": live_state.get("duration_sec"),
+                    "speed": _resolve_speed(live_state, live_usage, is_live=live_running, duration_sec=live_elapsed),
                     "brief_name": str(live_state.get("brief_name") or ""),
                     "brief_title": brief_title,
                     "brief_summary": brief_summary,
@@ -879,14 +931,7 @@ def _build_chat_rounds(repo: Path, slug: str | None, *, full_steps: bool = False
                         if parsed is not None and live_running
                         else (live_state.get("error_message") or (parsed["error_message"] if parsed else None))
                     ),
-                    "usage": {
-                        "input": int(usage.get("input") or 0),
-                        "output": int(usage.get("output") or 0),
-                        "cacheWrite": int(usage.get("cacheWrite") or 0),
-                        "cacheRead": int(usage.get("cacheRead") or 0),
-                        "totalTokens": int(usage.get("totalTokens") or 0),
-                        "cost": float(((usage.get("cost") or {}).get("total")) or 0.0),
-                    },
+                    "usage": live_usage,
                     "head_changed": bool(live_state.get("head_changed")),
                     "commits_created": live_state.get("commits_created") or [],
                     "files_changed": live_state.get("files_changed") or [],
@@ -934,6 +979,7 @@ def _build_chat_rounds(repo: Path, slug: str | None, *, full_steps: bool = False
             "current_turn": latest["turns_total"],
             "usage": u,
             "cache_hit_pct": cache_pct,
+            "speed": latest.get("speed"),
             "head_changed": latest["head_changed"],
             "commits_created": latest["commits_created"],
             "files_changed": latest["files_changed"],
@@ -1002,6 +1048,7 @@ def _build_monitor_payload(
         "task_usage": _sum_usage([r["usage"] for r in rounds]),
         "repo_usage": tasks_summary["usage"],
         "context": (state or {}).get("context"),
+        "speed": (state or {}).get("speed"),
         "server_time": time.time(),
     }
 

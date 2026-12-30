@@ -14,6 +14,7 @@ Pure Python 3 standard library implementation providing 7 subcommands:
 from __future__ import annotations
 
 import argparse
+from collections import deque
 import hashlib
 import json
 import os
@@ -35,6 +36,8 @@ DEFAULT_MAX_TURNS = 40
 DEFAULT_MAX_COST = 0.0
 MODELS_CACHE_TTL_SEC = 300
 TOOL_UPDATE_THROTTLE_SEC = 3.5
+SPEED_WINDOW_SEC = 4.0
+SPEED_FLUSH_THROTTLE_SEC = 0.5
 
 VALID_EFFORTS = ("off", "minimal", "low", "medium", "high", "xhigh", "max")
 
@@ -1170,6 +1173,14 @@ def _extract_last_nonempty_line(partial_result: Any) -> str | None:
     return None
 
 
+def _estimate_delta_tokens(text: str) -> float:
+    if not text:
+        return 0.0
+    ascii_chars = sum(1 for ch in text if ord(ch) < 128)
+    non_ascii = len(text) - ascii_chars
+    return max(0.25, (ascii_chars / 4.0) + (non_ascii / 1.5))
+
+
 class ProgressEmitter:
     """Writes concise real-time human-readable Pi progress to stderr, logs, and live_state.json."""
 
@@ -1195,11 +1206,66 @@ class ProgressEmitter:
         self._tool_update_state: dict[str, tuple[float, str]] = {}
         self._state: dict[str, Any] = dict(initial_state or {})
         self._live_touched: set[str] = set()
+        self._gen_started_at: float | None = None
+        self._gen_deltas: deque[tuple[float, float]] = deque()
+        self._total_gen_sec: float = 0.0
+        self._last_speed_flush: float = 0.0
+        self._last_avg_tps: float | None = None
         self.progress_log_path.parent.mkdir(parents=True, exist_ok=True)
         self.live_log_path.parent.mkdir(parents=True, exist_ok=True)
         self.progress_log_path.write_text("", encoding="utf-8")
         self.live_log_path.write_text("", encoding="utf-8")
         self._flush_state_locked()
+
+    def _record_stream_delta(self, delta: str) -> None:
+        if not delta:
+            return
+        now = time.monotonic()
+        est = _estimate_delta_tokens(delta)
+        with self._lock:
+            if self._gen_started_at is None:
+                self._gen_started_at = now
+            self._gen_deltas.append((now, est))
+            cutoff = now - SPEED_WINDOW_SEC
+            while self._gen_deltas and self._gen_deltas[0][0] < cutoff:
+                self._gen_deltas.popleft()
+            if (now - self._last_speed_flush) < SPEED_FLUSH_THROTTLE_SEC:
+                return
+            self._last_speed_flush = now
+            win_tokens = sum(t for _, t in self._gen_deltas)
+            win_start = self._gen_deltas[0][0] if len(self._gen_deltas) > 1 else self._gen_started_at
+            span = max(0.25, now - win_start)
+            live_tps = round(win_tokens / span, 1)
+            active_gen = max(0.0, now - self._gen_started_at)
+            self._state["speed"] = {
+                "tokens_per_sec": live_tps,
+                "mode": "live",
+                "gen_duration_sec": round(self._total_gen_sec + active_gen, 3),
+                "updated_epoch": time.time(),
+            }
+            self._flush_state_locked()
+
+    def _close_active_gen_locked(self) -> None:
+        if self._gen_started_at is not None:
+            self._total_gen_sec += max(0.1, time.monotonic() - self._gen_started_at)
+            self._gen_started_at = None
+        self._gen_deltas.clear()
+
+    def get_speed_summary(self, output_tokens: int, duration_sec: float) -> dict[str, Any]:
+        with self._lock:
+            self._close_active_gen_locked()
+            gen_sec = round(self._total_gen_sec, 3) if self._total_gen_sec > 0 else None
+        tps: float | None = None
+        if output_tokens > 0:
+            denom = gen_sec if (gen_sec and gen_sec > 0) else (duration_sec if duration_sec > 0 else None)
+            if denom:
+                tps = round(output_tokens / max(0.1, denom), 1)
+        return {
+            "tokens_per_sec": tps,
+            "mode": "avg" if tps is not None else "idle",
+            "gen_duration_sec": gen_sec,
+            "updated_epoch": time.time(),
+        }
 
     def _flush_state_locked(self) -> None:
         if self.live_state_path is None or not self._state:
@@ -1260,12 +1326,21 @@ class ProgressEmitter:
             with self._lock:
                 self._state["current_turn"] = self.turn_num
                 self._flush_state_locked()
+        elif ev_type == "message_start":
+            if (event.get("message") or {}).get("role") == "assistant":
+                with self._lock:
+                    self._gen_started_at = None
+                    self._gen_deltas.clear()
         elif ev_type == "message_update":
             sub = event.get("assistantMessageEvent")
             if not isinstance(sub, dict):
                 return
             sub_type = sub.get("type")
-            if sub_type == "thinking_end":
+            if sub_type in ("text_delta", "thinking_delta", "toolcall_delta"):
+                delta = sub.get("delta")
+                if isinstance(delta, str) and delta:
+                    self._record_stream_delta(delta)
+            elif sub_type == "thinking_end":
                 content = sub.get("content")
                 if isinstance(content, str) and content.strip():
                     self.emit(f"turn #{self.turn_num} | think: {_compact_one_line(content, 110)}")
@@ -1283,6 +1358,16 @@ class ProgressEmitter:
             args_obj = event.get("args")
             summary = _summarize_tool_args(tname, args_obj)
             with self._lock:
+                self._close_active_gen_locked()
+                cur_speed = self._state.get("speed")
+                if isinstance(cur_speed, dict) and cur_speed.get("mode") == "live":
+                    self._state["speed"] = {
+                        **cur_speed,
+                        "tokens_per_sec": self._last_avg_tps if self._last_avg_tps is not None else cur_speed.get("tokens_per_sec"),
+                        "mode": "avg",
+                        "gen_duration_sec": round(self._total_gen_sec, 3),
+                        "updated_epoch": time.time(),
+                    }
                 tc = self._state.setdefault("tool_calls", {})
                 tc[tname] = int(tc.get(tname, 0)) + 1
                 self._state["active_tool"] = {
@@ -1337,6 +1422,7 @@ class ProgressEmitter:
                 toks = usage.get("totalTokens")
                 tok_part = f" tokens={toks}" if isinstance(toks, int) else ""
                 with self._lock:
+                    self._close_active_gen_locked()
                     self._state["observed"] = {
                         "provider": msg.get("provider"),
                         "model": msg.get("model"),
@@ -1359,6 +1445,16 @@ class ProgressEmitter:
                         inp = int(total_u.get("input") or 0)
                         cr = int(total_u.get("cacheRead") or 0)
                         self._state["cache_hit_pct"] = round(100.0 * cr / max(1, inp + cr), 1) if (inp + cr) > 0 else 0.0
+                    out_tok = int(total_u.get("output") or 0)
+                    if out_tok > 0 and self._total_gen_sec > 0:
+                        self._last_avg_tps = round(out_tok / self._total_gen_sec, 1)
+                    if self._last_avg_tps is not None:
+                        self._state["speed"] = {
+                            "tokens_per_sec": self._last_avg_tps,
+                            "mode": "avg",
+                            "gen_duration_sec": round(self._total_gen_sec, 3),
+                            "updated_epoch": time.time(),
+                        }
                     if err_msg:
                         self._state["error_message"] = str(err_msg).strip()
                     elif stop_reason != "error":
@@ -2040,6 +2136,7 @@ def _execute_round(
             "cost": {"input": 0.0, "output": 0.0, "cacheRead": 0.0, "cacheWrite": 0.0, "total": 0.0},
         },
         "cache_hit_pct": 0.0,
+        "speed": {"tokens_per_sec": None, "mode": "idle", "gen_duration_sec": 0.0, "updated_epoch": started_epoch},
         "last_text_preview": "",
         "head_changed": False,
         "commits_created": [],
@@ -2220,7 +2317,9 @@ def _execute_round(
 
     inp_tok = int(parsed["usage"].get("input") or 0)
     cr_tok = int(parsed["usage"].get("cacheRead") or 0)
+    out_tok = int(parsed["usage"].get("output") or 0)
     final_cache_pct = round(100.0 * cr_tok / max(1, inp_tok + cr_tok), 1) if (inp_tok + cr_tok) > 0 else 0.0
+    final_speed = progress.get_speed_summary(out_tok, duration_sec)
     progress.finalize_state(
         {
             "session_id": effective_session_id,
@@ -2238,6 +2337,7 @@ def _execute_round(
             "tool_touched_paths": parsed["tool_touched_paths"],
             "usage": parsed["usage"],
             "cache_hit_pct": final_cache_pct,
+            "speed": final_speed,
             "head_changed": head_changed,
             "commits_created": commits_created,
             "files_changed": files_changed,
@@ -2255,6 +2355,9 @@ def _execute_round(
         "started_at": started_at,
         "finished_at": finished_at,
         "duration_sec": duration_sec,
+        "gen_duration_sec": final_speed.get("gen_duration_sec"),
+        "tokens_per_sec": final_speed.get("tokens_per_sec"),
+        "speed": final_speed,
         "process_exit_code": proc_rc,
         "exit_code": exit_code,
         "status": status,

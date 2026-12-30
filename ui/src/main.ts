@@ -12,6 +12,7 @@ interface ToolMeta {
   added?: number; deleted?: number; images?: ToolImage[]; code?: string;
 }
 interface Usage {input: number; output: number; cacheRead: number; cacheWrite: number; totalTokens?: number; cost: number}
+interface SpeedInfo {tokens_per_sec: number | null; mode: 'live' | 'avg' | 'idle'; gen_duration_sec?: number | null}
 interface StepItem {
   kind: 'think' | 'commentary' | 'tool' | 'retry_warn' | 'error' | 'compaction';
   turn?: number;
@@ -94,7 +95,8 @@ interface TaskRow {
 interface MonitorPayload {
   task_usage?: Usage;
   repo_usage?: Usage;
-  context?: {used: number; capacity: number; percent: number} | null;
+  context?: {used: number; capacity: number | null; percent: number | null} | null;
+  speed?: SpeedInfo | null;
   has_data?: boolean;
   repo?: string | null;
   slug?: string | null;
@@ -116,6 +118,7 @@ interface MonitorPayload {
     current_turn?: number;
     usage?: {input: number; output: number; cacheRead: number; cacheWrite: number; totalTokens: number; cost: number};
     cache_hit_pct?: number;
+    speed?: SpeedInfo | null;
     head_changed?: boolean;
     commits_created?: string[];
     files_changed?: string[];
@@ -188,6 +191,7 @@ const el = {
   viewChat: document.getElementById('viewChat')!,
   viewFiles: document.getElementById('viewFiles')!,
   scrollBottomBtn: document.getElementById('scrollBottomBtn') as HTMLButtonElement,
+  bottomGlow: document.getElementById('bottomGlow')!,
   bottomMeta: document.getElementById('bottomMeta')!,
   versionBtn: document.getElementById('versionBtn') as HTMLButtonElement,
   cleanBtn: document.getElementById('cleanBtn') as HTMLButtonElement,
@@ -514,6 +518,7 @@ const SVG_DOWN = '<svg width="9" height="9" viewBox="0 0 12 12" fill="none" stro
 const SVG_FILE = '<svg width="12" height="12" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"><path d="M4 2.5h5.5L13 6v7.5a1 1 0 0 1-1 1H4a1 1 0 0 1-1-1v-10a1 1 0 0 1 1-1z"/><path d="M9.5 2.5V6H13"/></svg>';
 const SVG_COPY = '<svg width="11" height="11" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"><rect x="5.5" y="5.5" width="8" height="8" rx="1.5"/><path d="M10.5 5.5V3.5a1 1 0 0 0-1-1h-6a1 1 0 0 0-1 1v6a1 1 0 0 0 1 1h2"/></svg>';
 const SVG_CHECK = '<svg width="11" height="11" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M3.5 8.5 6.5 11.5 12.5 4.5"/></svg>';
+const SVG_BOLT = '<svg width="10" height="10" viewBox="0 0 16 16" fill="currentColor" aria-hidden="true"><path d="M9.2 1.5 3.3 9h4.1l-.6 5.5L12.7 7H8.6l.6-5.5z"/></svg>';
 
 const FENCE_START = /^\s{0,3}(`{3,}|~{3,})(.*)$/;
 const HR_RE = /^\s{0,3}(?:(?:-\s*){3,}|(?:\*\s*){3,}|(?:_\s*){3,})\s*$/;
@@ -1541,6 +1546,136 @@ function renderRoundNav(payload: MonitorPayload): void {
   }
 }
 
+function renderMicroRingSvg(percent: number | null): string {
+  const size = 13;
+  const stroke = 2;
+  const r = (size - stroke) / 2;
+  const cx = size / 2;
+  if (percent === null || Number.isNaN(percent)) {
+    return (
+      `<svg class="ft-ring-svg" width="${size}" height="${size}" viewBox="0 0 ${size} ${size}" aria-hidden="true">` +
+        `<circle cx="${cx}" cy="${cx}" r="${r}" fill="none" stroke="var(--ft-track)" stroke-width="${stroke}" stroke-dasharray="2.4 2.4" />` +
+      `</svg>`
+    );
+  }
+  const clamped = Math.max(0, Math.min(100, percent));
+  const c = 2 * Math.PI * r;
+  const offset = c * (1 - clamped / 100);
+  return (
+    `<svg class="ft-ring-svg" width="${size}" height="${size}" viewBox="0 0 ${size} ${size}" aria-hidden="true">` +
+      `<circle cx="${cx}" cy="${cx}" r="${r}" fill="none" stroke="var(--ft-track)" stroke-width="${stroke}" />` +
+      `<circle class="ft-ring-arc" cx="${cx}" cy="${cx}" r="${r}" fill="none" stroke="currentColor"` +
+        ` stroke-width="${stroke}" stroke-linecap="round" stroke-opacity="${clamped > 0 ? 1 : 0}"` +
+        ` stroke-dasharray="${c.toFixed(2)}" stroke-dashoffset="${offset.toFixed(2)}"` +
+        ` transform="rotate(-90 ${cx} ${cx})" />` +
+    `</svg>`
+  );
+}
+
+function renderBottomTelemetry(payload: MonitorPayload): void {
+  const st = payload.state;
+  if (!currentRepo) {
+    el.bottomGlow.className = 'bottom-glow-fill';
+    el.bottomGlow.style.width = '0%';
+    el.bottomMeta.innerHTML = '<span class="ft-idle">等待 /pi-exec 任务…</span>';
+    el.bottomMeta.title = '';
+    return;
+  }
+
+  // 1. Context percentage & top 2px glow strip
+  const ctxCap = payload.context && typeof payload.context.capacity === 'number' && payload.context.capacity > 0 ? payload.context.capacity : null;
+  const ctxPct = ctxCap !== null && typeof payload.context?.percent === 'number'
+    ? Math.max(0, Math.min(100, payload.context.percent))
+    : null;
+  const ctxTone = ctxPct === null ? 'ft-tone-dim' : ctxPct >= 80 ? 'ft-tone-danger' : ctxPct >= 60 ? 'ft-tone-warn' : 'ft-tone-ok';
+  const ctxFull = ctxPct !== null
+    ? `上下文 ${ctxPct.toFixed(1)}% (${fmtCompactNum(payload.context?.used)} / ${fmtCompactNum(ctxCap!)})`
+    : payload.context?.used
+      ? `上下文已用 ${fmtCompactNum(payload.context.used)}（模型窗口容量未知）`
+      : '上下文容量未知';
+
+  if (ctxPct !== null) {
+    const glowTone = ctxPct >= 80 ? 'danger' : ctxPct >= 60 ? 'warn' : 'ok';
+    el.bottomGlow.className = `bottom-glow-fill ${glowTone}`;
+    el.bottomGlow.style.width = `${Math.max(4, ctxPct)}%`;
+  } else {
+    el.bottomGlow.className = 'bottom-glow-fill';
+    el.bottomGlow.style.width = '0%';
+  }
+
+  // 2. Cache hit percentage (aligned with displayed task_usage when available)
+  const taskU = payload.task_usage || st?.usage;
+  const hitDenom = taskU ? (taskU.input || 0) + (taskU.cacheRead || 0) : 0;
+  const hitPct = hitDenom > 0
+    ? (100 * (taskU!.cacheRead || 0)) / hitDenom
+    : typeof st?.cache_hit_pct === 'number' && st.cache_hit_pct > 0
+      ? st.cache_hit_pct
+      : null;
+  const hitTone = hitPct === null ? 'ft-tone-dim' : hitPct >= 70 ? 'ft-tone-ok' : hitPct >= 40 ? 'ft-tone-mid' : 'ft-tone-warn';
+  const hitFull = hitPct !== null
+    ? (hitDenom > 0
+        ? `缓存命中率 ${hitPct.toFixed(1)}% (R${fmtCompactNum(taskU?.cacheRead)} / ${fmtCompactNum(hitDenom)})`
+        : `缓存命中率 ${hitPct.toFixed(1)}%`)
+    : '暂无缓存命中数据';
+
+  // 3. Real-time / average token generation speed
+  const sp = payload.speed || st?.speed || null;
+  const tps = typeof sp?.tokens_per_sec === 'number' && sp.tokens_per_sec > 0 ? sp.tokens_per_sec : null;
+  const isLiveSpeed = Boolean(st?.running && sp?.mode === 'live' && tps !== null);
+  const speedCls = isLiveSpeed ? 'ft-speed-pill live' : tps !== null ? 'ft-speed-pill' : 'ft-speed-pill dim';
+  const speedText = tps !== null ? `${tps.toFixed(1)}tok/s` : '--tok/s';
+  const speedTitle = isLiveSpeed
+    ? `实时生成速度 ${tps!.toFixed(1)} tok/s（近 4s 滑动窗口）`
+    : tps !== null
+      ? `本轮平均输出速度 ${tps.toFixed(1)} tok/s`
+      : '等待输出速率统计';
+
+  // 4. Repo & costs
+  const repoName = repoBasename(currentRepo);
+  const taskCost = taskU ? `$${(taskU.cost || 0).toFixed(4)}` : '';
+  const repoCostNum = payload.repo_usage ? (payload.repo_usage.cost || 0) : payload.tasks_summary ? payload.tasks_summary.grand_cost : null;
+  const repoCost = repoCostNum !== null ? `$${repoCostNum.toFixed(4)}` : '';
+  const sid = st?.session_id ? st.session_id.slice(0, 8) : '';
+
+  const row1Parts: string[] = [
+    `<span class="ft-ring-item ${ctxTone}" title="${escapeHtml(ctxFull)}">${renderMicroRingSvg(ctxPct)}<span>Ctx ${ctxPct !== null ? `${Math.round(ctxPct)}%` : '--'}</span></span>`,
+    `<span class="ft-ring-item ${hitTone}" title="${escapeHtml(hitFull)}">${renderMicroRingSvg(hitPct)}<span>缓存 ${hitPct !== null ? `${Math.round(hitPct)}%` : '--'}</span></span>`,
+    `<span class="${speedCls}" title="${escapeHtml(speedTitle)}">${isLiveSpeed ? '<span class="ft-speed-dot" aria-hidden="true"></span>' : ''}${SVG_BOLT}<span>${escapeHtml(speedText)}</span></span>`,
+    `<span class="ft-sep" aria-hidden="true">|</span>`,
+    `<span class="ft-repo" title="${escapeHtml(currentRepo)}">${escapeHtml(repoName)}</span>`,
+  ];
+  if (taskCost || repoCost) {
+    const costHtml = [
+      taskCost ? `<span class="ft-cost" title="当前任务累计费用">${escapeHtml(taskCost)}</span>` : '',
+      taskCost && repoCost ? '<span class="ft-cost-slash" aria-hidden="true">/</span>' : '',
+      repoCost ? `<span class="ft-repo-cost" title="当前仓库累计费用">${escapeHtml(repoCost)}</span>` : '',
+    ].join('');
+    row1Parts.push(costHtml);
+  }
+
+  const row2Parts: string[] = [];
+  if (taskU) {
+    const wDim = !(taskU.cacheWrite > 0) ? ' dim' : '';
+    row2Parts.push(
+      `<span class="ft-tok ft-tok-in" title="任务输入 Token"><span class="ft-tok-dot" aria-hidden="true"></span>↑${fmtCompactNum(taskU.input)}</span>`,
+      `<span class="ft-tok ft-tok-out" title="任务输出 Token"><span class="ft-tok-dot" aria-hidden="true"></span>↓${fmtCompactNum(taskU.output)}</span>`,
+      `<span class="ft-tok ft-tok-read" title="缓存读取 Token"><span class="ft-tok-dot" aria-hidden="true"></span>R${fmtCompactNum(taskU.cacheRead)}</span>`,
+      `<span class="ft-tok ft-tok-write${wDim}" title="缓存写入 Token"><span class="ft-tok-dot" aria-hidden="true"></span>W${fmtCompactNum(taskU.cacheWrite)}</span>`,
+    );
+  }
+  if (sid) {
+    row2Parts.push(`<span class="ft-sid" title="Session ID: ${escapeHtml(st?.session_id || sid)}">· ${escapeHtml(sid)}</span>`);
+  }
+
+  el.bottomMeta.innerHTML =
+    `<div class="ft-row-top">${row1Parts.join('')}</div>` +
+    (row2Parts.length ? `<div class="ft-row-sub">${row2Parts.join('')}</div>` : '');
+
+  const taskLine = taskU ? `任务 ${usageLabel(taskU)}` : '';
+  const repoFull = payload.repo_usage ? `仓库累计 ${usageLabel(payload.repo_usage)}` : repoCost ? `仓库 ${repoCost}` : '';
+  el.bottomMeta.title = [currentRepo, ctxFull, hitFull, speedTitle, taskLine, repoFull].filter(Boolean).join('\n');
+}
+
 function renderChrome(payload: MonitorPayload): void {
   const st = payload.state;
   const s = (st?.status || 'idle').toLowerCase();
@@ -1605,28 +1740,7 @@ function renderChrome(payload: MonitorPayload): void {
   }
 
   renderRoundNav(payload);
-
-  // Compact 2-line telemetry footer (full details in tooltip)
-  if (currentRepo) {
-    const totalCost = payload.tasks_summary ? `$${payload.tasks_summary.grand_cost.toFixed(4)}` : '';
-    const sid = st?.session_id ? ` · ${st.session_id.slice(0, 8)}` : '';
-    const ctxCompact = payload.context && payload.context.capacity > 0
-      ? ` · Ctx ${payload.context.percent.toFixed(0)}%`
-      : '';
-    const ctxFull = payload.context && payload.context.capacity > 0
-      ? `Context ${payload.context.percent.toFixed(1)}% (${fmtCompactNum(payload.context.used)} / ${fmtCompactNum(payload.context.capacity)})`
-      : 'Context 容量未知';
-    const taskLine = payload.task_usage ? `任务 ${usageLabel(payload.task_usage)}` : '';
-    const repoLine = payload.repo_usage ? `仓库 $${(payload.repo_usage.cost || 0).toFixed(4)}` : totalCost ? `仓库 ${totalCost}` : '';
-    const line1 = `${repoBasename(currentRepo)}${sid}${ctxCompact}`;
-    const line2 = [taskLine, repoLine].filter(Boolean).join(' · ');
-    el.bottomMeta.textContent = [line1, line2].filter(Boolean).join('\n');
-    const repoFull = payload.repo_usage ? `仓库累计 ${usageLabel(payload.repo_usage)}` : repoLine;
-    el.bottomMeta.title = `${currentRepo}\n${taskLine}\n${repoFull}\n${ctxFull}`;
-  } else {
-    el.bottomMeta.textContent = '等待 /pi-exec 任务…';
-    el.bottomMeta.title = '';
-  }
+  renderBottomTelemetry(payload);
 }
 
 function applyPayload(payload: MonitorPayload | undefined, force = false): void {
@@ -1676,7 +1790,9 @@ async function pollOnce(force = false, notify = false): Promise<void> {
   } catch {
     if (!isCurrent()) return;
     const updated = lastSuccessAt === null ? '尚未成功更新' : `最后成功更新 ${new Date(lastSuccessAt).toLocaleTimeString()}`;
-    el.bottomMeta.textContent = `数据可能已过期 · ${updated}`;
+    el.bottomGlow.className = 'bottom-glow-fill';
+    el.bottomGlow.style.width = '0%';
+    el.bottomMeta.innerHTML = `<span class="ft-stale">数据可能已过期 · ${escapeHtml(updated)}</span>`;
     el.statusDot.className = 'status-dot warn';
     if (notify) showToast('刷新失败，请重试');
   } finally {

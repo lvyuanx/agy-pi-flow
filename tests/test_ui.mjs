@@ -403,3 +403,53 @@ test('GitHub Release update banner displays available update, handles one-click 
   assert.ok(api.el.updateBanner.classList.contains('done'));
   assert.match(api.el.updateBannerText.textContent, /已更新至 v1\.4\.0.*重启 Antigravity 生效/);
 });
+
+test('Scheme C footer renders 13px dual SVG rings for context and cache hit plus live/avg tok/s speed and glow bar', () => {
+  const {api} = harness();
+  api.select('/workspace/agy-pi-flow', 'feat-footer');
+  api.renderChrome({
+    repo: '/workspace/agy-pi-flow',
+    slug: 'feat-footer',
+    state: {status: 'running', running: true, session_id: '01a2c576abcdef', cache_hit_pct: 93.2},
+    task_usage: {input: 11100, output: 1800, cacheRead: 153400, cacheWrite: 0, cost: 0.3523},
+    repo_usage: {input: 50000, output: 12000, cacheRead: 900000, cacheWrite: 0, cost: 11.9211},
+    context: {used: 16000, capacity: 200000, percent: 8.0},
+    speed: {tokens_per_sec: 30.5, mode: 'live', gen_duration_sec: 2.1},
+    rounds: [],
+    tasks_summary: {repo: '/workspace/agy-pi-flow', tasks_count: 1, grand_tokens: 166300, grand_cost: 11.9211, tasks: []},
+  });
+
+  const html = api.el.bottomMeta.innerHTML;
+  assert.equal((html.match(/class="ft-ring-svg" width="13" height="13"/g) || []).length, 2);
+  assert.match(html, /Ctx 8%/);
+  assert.match(html, /缓存 93%/);
+  assert.match(html, /ft-speed-pill live/);
+  assert.match(html, /30\.5tok\/s/);
+  assert.match(html, /\$0\.3523/);
+  assert.match(html, /\$11\.9211/);
+  assert.match(html, /01a2c576/);
+  assert.equal(api.el.bottomGlow.className, 'bottom-glow-fill ok');
+  assert.equal(api.el.bottomGlow.style.width, '8%');
+
+  // High context (>=80%) switches glow strip & ring to danger; completed round renders steady avg speed
+  api.renderChrome({
+    repo: '/workspace/agy-pi-flow',
+    slug: 'feat-footer',
+    state: {status: 'ok', running: false, session_id: '01a2c576abcdef'},
+    task_usage: {input: 80000, output: 5000, cacheRead: 20000, cacheWrite: 500, cost: 1.25},
+    repo_usage: {input: 80000, output: 5000, cacheRead: 20000, cacheWrite: 500, cost: 1.25},
+    context: {used: 170000, capacity: 200000, percent: 85.0},
+    speed: {tokens_per_sec: 28.4, mode: 'avg', gen_duration_sec: 12.0},
+    rounds: [],
+    tasks_summary: {repo: '/workspace/agy-pi-flow', tasks_count: 1, grand_tokens: 105500, grand_cost: 1.25, tasks: []},
+  });
+  const htmlDone = api.el.bottomMeta.innerHTML;
+  assert.match(htmlDone, /ft-ring-item ft-tone-danger/);
+  assert.match(htmlDone, /Ctx 85%/);
+  assert.match(htmlDone, /ft-ring-item ft-tone-warn/);
+  assert.match(htmlDone, /缓存 20%/);
+  assert.doesNotMatch(htmlDone, /ft-speed-pill live/);
+  assert.match(htmlDone, /28\.4tok\/s/);
+  assert.equal(api.el.bottomGlow.className, 'bottom-glow-fill danger');
+  assert.equal(api.el.bottomGlow.style.width, '85%');
+});
