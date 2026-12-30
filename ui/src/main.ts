@@ -916,6 +916,15 @@ function renderToolBody(step: StepItem): HTMLElement {
   return body;
 }
 
+function toolDotClass(name: string | undefined, running?: boolean): string {
+  if (running) return 'step-dot dot-live';
+  const n = (name || '').toLowerCase();
+  if (n === 'read' || n === 'grep' || n === 'find' || n === 'ls') return 'step-dot dot-read';
+  if (n === 'edit' || n === 'write' || n === 'multi_edit' || n === 'apply_patch' || n === 'notebook_edit') return 'step-dot dot-edit';
+  if (n === 'bash' || n === 'powershell') return 'step-dot dot-exec';
+  return 'step-dot';
+}
+
 function renderStep(step: StepItem, roundKey: string, idx: number, round = Number(roundKey.match(/::r(\d+)$/)?.[1] || 1)): HTMLElement {
   const stepId = step.id || `${step.kind}:${step.turn || 0}:${idx}`;
   const toolKey = `${roundKey}::${stepId}`;
@@ -952,17 +961,25 @@ function renderStep(step: StepItem, roundKey: string, idx: number, round = Numbe
   const sum = document.createElement('summary');
   sum.className = isThinking ? 'thinking-summary' : 'tool-card-head';
   if (isThinking) {
-    sum.innerHTML = `${SVG_THINK}<span>${step.running ? '思考中…' : '思考过程'}</span>${step.running ? '<span class="thinking-pulse" aria-hidden="true"></span>' : ''}`;
+    const dotCls = step.running ? 'step-dot dot-live' : 'step-dot dot-think';
+    sum.innerHTML = `<span class="${dotCls}" aria-hidden="true"></span><span>${step.running ? '思考中…' : '思考过程'}</span>`;
   } else {
     const left = document.createElement('div'); left.className = 'tool-head-left';
+    const dot = document.createElement('span');
+    dot.className = toolDotClass(step.name, step.running);
+    dot.setAttribute('aria-hidden', 'true');
     const name = document.createElement('span'); name.className = 'tool-name'; name.textContent = step.name || 'tool';
     const arg = document.createElement('span'); arg.className = 'tool-arg-preview'; arg.textContent = step.tool_meta?.path || step.args_summary || '';
-    left.append(name, arg);
+    left.append(dot, name, arg);
     const meta = document.createElement('div'); meta.className = 'tool-meta';
     const stateCls = step.is_error || step.status === 'interrupted' ? 'tag-err' : 'tag-ok';
     const stateTxt = step.status === 'interrupted' ? '已中断' : step.is_error ? 'ERR' : 'ok';
     const dur = typeof step.duration_ms === 'number' ? ` ${step.duration_ms}ms` : '';
-    meta.innerHTML = step.running ? '<span class="tag-run">运行中…</span>' : `<span class="${stateCls}">${stateTxt}${dur}</span>`;
+    const hasDiffCounts = typeof step.tool_meta?.added === 'number' || typeof step.tool_meta?.deleted === 'number';
+    const diffHtml = hasDiffCounts
+      ? `<span class="tool-meta-diff"><span class="diff-add">+${step.tool_meta?.added || 0}</span><span class="diff-del">-${step.tool_meta?.deleted || 0}</span></span>`
+      : '';
+    meta.innerHTML = step.running ? `${diffHtml}<span class="tag-run">运行中…</span>` : `${diffHtml}<span class="${stateCls}">${stateTxt}${dur}</span>`;
     sum.append(left, meta);
   }
   det.appendChild(sum);
@@ -1149,15 +1166,18 @@ function renderChat(payload: MonitorPayload): void {
       block.appendChild(det);
     }
 
-    // 3. Model Eyebrow (GPT 6 ASTRA)
+    // 3. Model Eyebrow (micro accent dot + GPT 6 ASTRA · low ✓)
     const eyebrow = document.createElement('div');
     eyebrow.className = 'assistant-eyebrow';
     eyebrow.dataset.patchKey = 'model';
-    eyebrow.appendChild(document.createTextNode(r.model_display || 'PI AGENT'));
+    const eyeDot = document.createElement('span');
+    eyeDot.className = 'eyebrow-dot';
+    eyeDot.setAttribute('aria-hidden', 'true');
+    eyebrow.append(eyeDot, document.createTextNode(r.model_display || 'PI AGENT'));
     if (r.effort) {
       const ef = document.createElement('span');
       ef.className = 'effort-tag';
-      ef.textContent = r.effort;
+      ef.textContent = `· ${r.effort}`;
       eyebrow.appendChild(ef);
     }
     if (r.model_confirmed === true) {

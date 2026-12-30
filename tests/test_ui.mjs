@@ -491,3 +491,35 @@ test('Scheme 2 topbar syncs taskPill status tone, roundBadge, filesCountBadge, a
   assert.equal(api.el.filesCountBadge.classList.contains('visible'), false);
   assert.equal(api.el.filesCountBadge.textContent, '');
 });
+
+test('Scheme B chat area renders micro-dot tool categories, inline edit diff counts, and eyebrow accent dot', () => {
+  const {api} = harness();
+  api.select('/workspace/agy-pi-flow', 'chat-b');
+  api.renderChat({
+    rounds: [
+      round({
+        round: 1,
+        effort: 'low',
+        model_confirmed: true,
+        final_markdown: 'Done.',
+        steps: [
+          {kind: 'think', id: 't1', text: 'plan', running: false},
+          {kind: 'tool', id: 'c1', name: 'read', args_summary: 'a.ts', status: 'ok', duration_ms: 18, running: false},
+          {kind: 'tool', id: 'c2', name: 'edit', args_summary: 'b.ts', status: 'ok', duration_ms: 42, running: false, tool_meta: {path: 'b.ts', added: 24, deleted: 8}},
+          {kind: 'tool', id: 'c3', name: 'bash', args_summary: 'npm test', status: 'ok', duration_ms: 680, running: false},
+          {kind: 'tool', id: 'c4', name: 'bash', args_summary: 'sleep 1', status: 'running', running: true},
+        ],
+      }),
+    ],
+  });
+
+  const nodes = all(api.el.viewChat);
+  assert.ok(nodes.some(n => n.className === 'eyebrow-dot'));
+  assert.ok(nodes.some(n => n.className === 'effort-tag' && n.textContent === '· low'));
+  assert.ok(nodes.some(n => n.className === 'step-dot dot-read'));
+  assert.ok(nodes.some(n => n.className === 'step-dot dot-edit'));
+  assert.ok(nodes.some(n => n.className === 'step-dot dot-exec'));
+  assert.ok(nodes.some(n => n.className === 'step-dot dot-live'));
+  const editMeta = nodes.find(n => n.className === 'tool-meta' && n.innerHTML.includes('+24'));
+  assert.ok(editMeta && editMeta.innerHTML.includes('-8'), 'edit tool header must display inline +added/-deleted diff stats');
+});
