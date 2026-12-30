@@ -250,11 +250,14 @@ def _parse_jsonl_cached(jsonl_path: Path) -> dict[str, Any]:
                 delta = sub.get("delta")
                 if isinstance(delta, str):
                     streaming_chunks.append(delta)
+                    error_message = None
             elif sub_type == "text_end":
                 txt = sub.get("content")
                 if isinstance(txt, str) and txt.strip():
                     streaming_chunks = [txt.strip()]
+                    error_message = None
         elif ev_type == "tool_execution_start":
+            error_message = None
             tool_calls_count += 1
             tname = str(ev.get("toolName") or "tool")
             call_id = str(ev.get("toolCallId") or f"call_{tool_calls_count}")
@@ -300,7 +303,12 @@ def _parse_jsonl_cached(jsonl_path: Path) -> dict[str, Any]:
                 stop_reason = msg.get("stopReason")
                 err = msg.get("errorMessage")
                 if isinstance(err, str) and err.strip():
-                    error_message = err.strip()
+                    err_clean = err.strip()
+                    error_message = err_clean
+                    steps.append({"kind": "retry_warn", "turn": turn_num, "text": err_clean[:500]})
+                elif stop_reason != "error":
+                    # Subsequent healthy assistant turn cleared earlier transient error
+                    error_message = None
                 u = msg.get("usage")
                 if isinstance(u, dict):
                     for k in ("input", "output", "cacheRead", "totalTokens"):
@@ -505,7 +513,11 @@ def _build_chat_rounds(repo: Path, slug: str | None) -> tuple[dict[str, Any] | N
                     "turns_total": int(r.get("assistant_turns") or (parsed["assistant_turns"] if parsed else 0)),
                     "tool_calls_count": tool_total,
                     "final_markdown": final_md,
-                    "error_message": r.get("error_message") or (parsed["error_message"] if parsed else None),
+                    "error_message": (
+                        parsed["error_message"]
+                        if parsed is not None and r.get("stop_reason") == "stop" and r.get("process_exit_code") == 0
+                        else (r.get("error_message") or (parsed["error_message"] if parsed else None))
+                    ),
                     "usage": {
                         "input": int(usage.get("input") or 0),
                         "output": int(usage.get("output") or 0),
@@ -573,7 +585,11 @@ def _build_chat_rounds(repo: Path, slug: str | None) -> tuple[dict[str, Any] | N
                     "turns_total": int(live_state.get("current_turn") or (parsed["assistant_turns"] if parsed else 0)),
                     "tool_calls_count": tool_total,
                     "final_markdown": live_md,
-                    "error_message": live_state.get("error_message") or (parsed["error_message"] if parsed else None),
+                    "error_message": (
+                        parsed["error_message"]
+                        if parsed is not None and live_running
+                        else (live_state.get("error_message") if not live_running else None)
+                    ),
                     "usage": {
                         "input": int(usage.get("input") or 0),
                         "output": int(usage.get("output") or 0),

@@ -6,7 +6,7 @@ import {
 import {z} from 'zod';
 
 interface StepItem {
-  kind: 'think' | 'commentary' | 'tool';
+  kind: 'think' | 'commentary' | 'tool' | 'retry_warn';
   turn?: number;
   id?: string;
   text?: string;
@@ -430,6 +430,12 @@ function renderStep(step: StepItem, roundKey: string, idx: number): HTMLElement 
     const body = document.createElement('span');
     body.innerHTML = renderInlineMarkdown(step.text || '');
     d.append(ic, body);
+    return d;
+  }
+  if (step.kind === 'retry_warn') {
+    const d = document.createElement('div');
+    d.className = 'step-retry-warn';
+    d.textContent = `⚠ 瞬断重试：${step.text || ''}`;
     return d;
   }
   if (step.kind === 'commentary') {
