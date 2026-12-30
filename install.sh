@@ -13,12 +13,12 @@ for arg in "$@"; do
 Usage: ./install.sh [--rebuild] [--no-bin]
 
 Options:
-  --rebuild   Force rebuilding ui/dist/monitor.html via npm ci && npm run build
+  --rebuild   Force rebuilding ui/dist/board.html via npm ci && npm run build
   --no-bin    Skip symlinking the `pi-exec` CLI shortcut into ~/.local/bin
 
 Environment variables:
-  PI_EXEC_MONITOR_INSTALL_DIR  Override plugin install directory (default: ~/.gemini/config/plugins/pi-exec-monitor)
-  PI_EXEC_BIN_DIR              Override CLI symlink directory (default: ~/.local/bin)
+  AGY_PI_FLOW_INSTALL_DIR  Override plugin install directory (default: ~/.gemini/config/plugins/agy-pi-flow)
+  PI_EXEC_BIN_DIR          Override CLI symlink directory (default: ~/.local/bin)
 EOF
       exit 0
       ;;
@@ -30,13 +30,13 @@ EOF
 done
 
 source_dir="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)"
-target_dir="${PI_EXEC_MONITOR_INSTALL_DIR:-$HOME/.gemini/config/plugins/pi-exec-monitor}"
+target_dir="${AGY_PI_FLOW_INSTALL_DIR:-$HOME/.gemini/config/plugins/agy-pi-flow}"
 bin_dir="${PI_EXEC_BIN_DIR:-$HOME/.local/bin}"
 
 command -v python3 >/dev/null || { printf 'Python 3.10+ is required.\n' >&2; exit 1; }
 python3 -c 'import sys; sys.exit(0 if sys.version_info >= (3, 10) else "Python 3.10+ is required.")'
 
-if [ "$rebuild" = true ] || [ ! -f "$source_dir/ui/dist/monitor.html" ]; then
+if [ "$rebuild" = true ] || [ ! -f "$source_dir/ui/dist/board.html" ]; then
   command -v node >/dev/null || { printf 'Node.js 18+ is required to build the UI.\n' >&2; exit 1; }
   command -v npm >/dev/null || { printf 'npm is required to build the UI.\n' >&2; exit 1; }
   node -e 'if (Number(process.versions.node.split(".")[0]) < 18) { console.error("Node.js 18+ is required."); process.exit(1); }'
@@ -59,7 +59,7 @@ files=(
   ui/build.mjs
   ui/src/main.ts
   ui/src/template.html
-  ui/dist/monitor.html
+  ui/dist/board.html
 )
 
 for file in "${files[@]}"; do
@@ -83,8 +83,8 @@ if [ "$install_bin" = true ]; then
   printf 'Linked CLI shortcut: %s/pi-exec\n' "$bin_dir"
 fi
 
-printf 'Installed Pi Exec & Monitor plugin to %s\n' "$target_dir"
+printf 'Installed Agy Pi Flow plugin to %s\n' "$target_dir"
 printf 'Includes:\n'
 printf '  - /pi-exec workflow skill (%s/skills/pi-exec/SKILL.md)\n' "$target_dir"
-printf '  - Pi Exec Monitor side-pane MCP App (%s/server.py)\n' "$target_dir"
-printf 'Reload Antigravity plugins (or restart Antigravity once) to use /pi-exec and Pi Exec Monitor.\n'
+printf '  - Agy Pi Flow side-pane task board (%s/server.py)\n' "$target_dir"
+printf 'Reload Antigravity plugins (or restart Antigravity once) to use /pi-exec and Agy Pi Flow.\n'

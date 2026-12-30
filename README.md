@@ -1,11 +1,11 @@
-# Pi Exec & Monitor
+# Agy Pi Flow
 
-一站式 Antigravity 插件：同时内置 **`/pi-exec` 编排工作流**（Antigravity 管理决策 + Pi CLI 全权执行）与 **Pi Web 风格原生侧边栏实时监控器（MCP App）**。克隆安装一次，即可开箱即用。
+**Antigravity × Pi CLI 编排工作流与实时任务看板** —— 一站式 Antigravity 插件，内置 **`/pi-exec` 闭环工作流**（Antigravity 决策监督 + Pi CLI 全权执行）与 **Pi Web 风格原生侧边栏任务看板（MCP App）**。克隆安装一次，开箱即用。
 
 ## 核心能力
 
-### 1. 内置 `/pi-exec` 工作流（`skills/pi-exec/`）
-- **严格职责分离**：Antigravity 只负责拆解决策、编写落盘简报、监督验收；Pi CLI 负责全部代码分析、修改、测试与返工。
+### 1. 内置 `/pi-exec` 编排工作流（`skills/pi-exec/`）
+- **严格职责分离**：Antigravity 只负责拆解决策、编写落盘简报、进度监督与最终验收；Pi CLI 负责全部代码分析、修改、测试与返工。
 - **灵活模型与思考强度控制**：支持 `/pi-exec`、`/pi-exec <model> [effort]`、`/pi-exec <计划内容>` 及组合用法；兼容 `provider/model`、`model:effort`、模糊模型名和 7 档中英文思考强度（`off`..`max` / `关闭`..`最大`）。
 - **强护栏与高效率**：
   - 执行前校验模型/强度，执行后严格核验 `model_confirmed: true`（429 限流退出码 `4`，模型/强度漂移退出码 `5`）；
@@ -13,11 +13,11 @@
   - 双超时保护（`--timeout 900` 硬超时 + `--idle-timeout 180` 无活动卡死超时）与 `--max-turns` / `--max-cost` 预算熔断（退出码 `6`）；
   - 按任务 `slug` 隔离持久会话（`.ai/sessions/<slug>.json`），自动创建 `.ai/.gitignore` 杜绝污染 `git status`，自动检测 `HEAD` 提交变更与精确 `diff_stat`。
 
-### 2. 原生侧边栏实时监控器（MCP App）
-- **Pi Web 风格对话界面**：右侧任务气泡（支持展开完整简报）、可折叠过程摘要（`> N 条消息 · M 次工具调用 · 耗时 · 费用`）、工具调用参数/输出卡片、瞬断重试提示、带不可选行号与一键复制的折叠代码块、底部 `↑ / ↓ / R / $` 用量脚注与悬浮回底按钮。
-- **零 LLM Token 实时轮询**：后端为纯 Python 标准库 stdio MCP Server，前端轮询工具全部声明 `visibility: ["app"]`（模型不可见），**监控刷新本身不消耗任何 LLM Token**。
-- **派发即自动弹出**：`/pi-exec` 派发任务后自动调用 `open_pi_monitor` 打开或刷新侧边栏；回复下方附带改动文件胶囊，点击直接通过 `toggle-aux-pane` 在侧边栏打开源码。
-- **跨仓库自动跟随**：支持自动跟踪最近任务，或手动切换历史 `slug`、一键清理超过 7 天的 `.jsonl` 原始日志。
+### 2. 原生侧边栏任务看板（MCP App）
+- **Pi Web 风格对话式看板**：右侧任务简报气泡（支持展开全文）、可折叠过程摘要（`> N 条消息 · M 次工具调用 · 耗时 · 费用`）、工具调用参数/输出卡片、瞬断重试提示、带不可选行号与一键复制的折叠代码块、底部 `↑ / ↓ / R / $` 用量脚注与悬浮回底按钮。
+- **零 LLM Token 实时轮询**：后端为纯 Python 标准库 stdio MCP Server，前端轮询工具全部声明 `visibility: ["app"]`（模型不可见），**看板刷新本身不消耗任何 LLM Token**。
+- **派发即自动弹出**：`/pi-exec` 派发任务后自动调用 `open_pi_board` 打开或刷新侧边栏任务看板；回复下方附带改动文件胶囊，点击直接通过 `toggle-aux-pane` 在侧边栏打开源码。
+- **跨仓库多任务管理**：支持自动跟随最近任务，或随时切换当前仓库历史 `slug`、查看改动文件列表、一键清理超过 7 天的 `.jsonl` 原始日志。
 
 ---
 
@@ -26,25 +26,25 @@
 - 支持插件与 MCP Apps 侧边栏入口的 Antigravity 宿主
 - 已安装并认证可用的本机 [Pi CLI](https://pi.dev)（`pi --version` 与 `pi --list-models` 正常）
 - Python 3.10+（运行 `pi_exec.py` 与 MCP Server，零第三方 Python 依赖）
-- Node.js 18+ 与 npm（仅在修改并重建前端 UI 时需要；仓库已预构建 `ui/dist/monitor.html`，日常安装无需 Node.js）
+- Node.js 18+ 与 npm（仅在修改并重建前端 UI 时需要；仓库已预构建 `ui/dist/board.html`，日常安装无需 Node.js）
 
 ---
 
 ## 一键安装
 
 ```bash
-git clone https://github.com/lvyuanx/pi-exec-monitor.git
-cd pi-exec-monitor
+git clone https://github.com/lvyuanx/agy-pi-flow.git
+cd agy-pi-flow
 ./install.sh
 ```
 
 `./install.sh` 默认会完成两件事：
-1. 将插件按白名单安装/更新至 `~/.gemini/config/plugins/pi-exec-monitor/`（包含 `/pi-exec` 技能与 `Pi Exec Monitor` MCP App，不复制 `.git`、`.ai`、`node_modules`）。
+1. 将插件按白名单安装/更新至 `~/.gemini/config/plugins/agy-pi-flow/`（包含 `/pi-exec` 工作流技能与 `Agy Pi Flow` 侧边栏任务看板，不复制 `.git`、`.ai`、`node_modules`）。
 2. 在 `~/.local/bin/pi-exec` 创建全局命令软链（如不需要可加 `--no-bin`）。
 
 常用安装选项：
 ```bash
-./install.sh --rebuild   # 强制重新构建 ui/dist/monitor.html 后安装
+./install.sh --rebuild   # 强制重新构建 ui/dist/board.html 后安装
 ./install.sh --no-bin    # 仅安装插件，不创建 ~/.local/bin/pi-exec 软链
 ```
 
@@ -63,14 +63,14 @@ cd pi-exec-monitor
 /pi-exec                         # 使用默认模型执行当前对话已确认的计划
 ```
 
-派发后，右侧 **Pi Exec Monitor** 侧边栏会自动弹出实时跟踪进度；你也可以随时点击侧边栏 **`+` 菜单 → Pi Exec Monitor** 或从左侧栏全屏打开。
+派发后，右侧 **Agy Pi Flow** 任务看板会自动弹出实时跟踪进度；你也可以随时点击侧边栏 **`+` 菜单 → Agy Pi Flow** 或从左侧栏全屏打开。
 
 ### 自定义默认模型与思考强度（可选）
 
 `pi_exec.py` 默认按以下顺序自动决定默认模型，无需修改源码即可适配任意用户的 Pi 配置：
 1. 环境变量 `PI_EXEC_DEFAULT_MODEL`（思考强度由 `PI_EXEC_DEFAULT_EFFORT` 控制，默认 `low`）
 2. 本机 `~/.pi/agent/settings.json` 中的 `defaultModel`
-3. `pi --list-models` 返回的第一个可用模型
+3. `pi --list-models` 返回的第一个可用模型（优先选择支持 thinking 的模型）
 
 例如在 `~/.zshrc` 中固定你偏好的默认模型：
 ```bash
@@ -101,10 +101,10 @@ skills/pi-exec/
 ├── scripts/pi_exec.py                      纯 Python 标准库 Pi CLI 编排执行器
 └── references/brief-template.md            Round 1 / Round N+1 落盘任务简报模板
 ui/
-├── src/main.ts                             MCP Apps 前端（@modelcontextprotocol/ext-apps）
+├── src/main.ts                             MCP Apps 任务看板前端（@modelcontextprotocol/ext-apps）
 ├── src/template.html                       Pi Web 风格样式与主题变量
 ├── build.mjs                               esbuild 单文件打包脚本
-└── dist/monitor.html                       预构建单文件 HTML（开箱即用）
+└── dist/board.html                         预构建单文件 HTML（开箱即用）
 ```
 
 修改前端 UI 后重新打包：
@@ -123,7 +123,7 @@ printf '%s\n' \
   '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-03-26","capabilities":{},"clientInfo":{"name":"smoke","version":"1"}}}' \
   '{"jsonrpc":"2.0","method":"notifications/initialized"}' \
   '{"jsonrpc":"2.0","id":2,"method":"tools/list"}' \
-  '{"jsonrpc":"2.0","id":3,"method":"resources/read","params":{"uri":"ui://pi-exec-monitor/app.html"}}' \
+  '{"jsonrpc":"2.0","id":3,"method":"resources/read","params":{"uri":"ui://agy-pi-flow/board.html"}}' \
   | python3 server.py
 ```
 

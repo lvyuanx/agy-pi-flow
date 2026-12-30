@@ -22,7 +22,7 @@ const template = fs.readFileSync(path.join(srcDir, 'template.html'), 'utf-8');
 const html = template.replace('/*__APP_BUNDLE__*/', () => jsCode);
 
 fs.mkdirSync(distDir, {recursive: true});
-const outPath = path.join(distDir, 'monitor.html');
+const outPath = path.join(distDir, 'board.html');
 fs.writeFileSync(outPath, html, 'utf-8');
 const kb = (Buffer.byteLength(html, 'utf-8') / 1024).toFixed(1);
 console.log(`Built ${outPath} (${kb} KiB)`);

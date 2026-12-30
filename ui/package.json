@@ -1,6 +1,6 @@
 {
-  "name": "pi-exec-monitor-ui",
-  "version": "1.0.0",
+  "name": "agy-pi-flow-ui",
+  "version": "1.2.0",
   "private": true,
   "type": "module",
   "scripts": {

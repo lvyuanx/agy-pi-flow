@@ -1,11 +1,11 @@
 {
-  "name": "pi-exec-monitor",
-  "displayName": "Pi Exec & Monitor",
-  "version": "1.1.0",
-  "description": "All-in-one Antigravity plugin bundling the /pi-exec orchestration workflow (Antigravity supervises, Pi CLI executes) and the native Pi Web-style side-pane monitor with zero-LLM-token live polling.",
+  "name": "agy-pi-flow",
+  "displayName": "Agy Pi Flow",
+  "version": "1.2.0",
+  "description": "Antigravity × Pi CLI orchestration workflow (/pi-exec) with a native Pi Web-style side-pane task board and zero-LLM-token live polling.",
   "suggestedPrompts": [
     "/pi-exec 帮我检查当前仓库的测试状态并修复失败用例",
-    "打开 Pi Exec Monitor 侧边栏查看当前或最近的 Pi 执行进度",
+    "打开 Agy Pi Flow 任务看板查看当前或最近的 Pi 执行进度",
     "查看当前仓库所有 /pi-exec 任务的执行状态、轮次与费用汇总"
   ]
 }

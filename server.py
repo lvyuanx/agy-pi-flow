@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
-"""Zero-dependency Python stdio MCP Server for Pi Exec Monitor (Antigravity MCP App).
+"""Zero-dependency Python stdio MCP Server for Agy Pi Flow Task Board (Antigravity MCP App).
 
 Parses `.ai/sessions/<slug>.json`, `.ai/pi_exec_live_state.json`, and per-round `.jsonl`
 event streams (with in-memory mtime/size caching) into a structured Pi Web-style
-conversation model while keeping all polling tools App-Only (zero LLM token cost).
+task board view while keeping all polling tools App-Only (zero LLM token cost).
 """
 
 from __future__ import annotations
@@ -18,9 +18,9 @@ from pathlib import Path
 from typing import Any
 
 PLUGIN_ROOT = Path(__file__).resolve().parent
-APP_URI = "ui://pi-exec-monitor/app.html"
+APP_URI = "ui://agy-pi-flow/board.html"
 APP_MIME = "text/html;profile=mcp-app"
-DEFAULT_HTML_PATH = PLUGIN_ROOT / "ui" / "dist" / "monitor.html"
+DEFAULT_HTML_PATH = PLUGIN_ROOT / "ui" / "dist" / "board.html"
 MAX_BRIEF_CHARS = 24000
 MAX_TOOL_OUTPUT_CHARS = 1600
 MAX_TOOL_ARGS_CHARS = 1200
@@ -700,7 +700,7 @@ def _build_monitor_payload(
     }
 
 
-def tool_open_pi_monitor(args: dict[str, Any]) -> dict[str, Any]:
+def tool_open_pi_board(args: dict[str, Any]) -> dict[str, Any]:
     repo_arg = args.get("repo") if isinstance(args.get("repo"), str) and args.get("repo").strip() else None
     slug_arg = args.get("slug") if isinstance(args.get("slug"), str) and args.get("slug").strip() else None
     structured = _build_monitor_payload(
@@ -712,7 +712,7 @@ def tool_open_pi_monitor(args: dict[str, Any]) -> dict[str, Any]:
     )
     st = structured.get("state") or {}
     txt = (
-        f"Pi Exec Monitor opened: repo={structured.get('repo') or '-'}, "
+        f"Agy Pi Flow board opened: repo={structured.get('repo') or '-'}, "
         f"slug={structured.get('slug') or '-'}, status={st.get('status') or 'idle'}, "
         f"rounds={len(structured.get('rounds') or [])}"
     )
@@ -790,10 +790,10 @@ def tool_clean_pi_logs(args: dict[str, Any]) -> dict[str, Any]:
 
 TOOLS_SPEC: list[dict[str, Any]] = [
     {
-        "name": "open_pi_monitor",
-        "title": "Pi Exec Monitor",
+        "name": "open_pi_board",
+        "title": "Agy Pi Flow",
         "description": (
-            "Open or refresh the Pi Exec Monitor side pane to track live Pi CLI execution progress "
+            "Open or refresh the Agy Pi Flow side-pane task board to track live /pi-exec execution progress "
             "in a Pi Web-style conversation view, with collapsible tool calls, telemetry, and changed files."
         ),
         "inputSchema": {
@@ -807,8 +807,8 @@ TOOLS_SPEC: list[dict[str, Any]] = [
             "ui": {"resourceUri": APP_URI},
             "com.google.antigravity/ui": {
                 "entrypoints": [
-                    {"type": "aux_pane", "title": "Pi Exec Monitor", "hideFloatingComposer": True},
-                    {"type": "global", "title": "Pi Exec Monitor"},
+                    {"type": "aux_pane", "title": "Agy Pi Flow", "hideFloatingComposer": True},
+                    {"type": "global", "title": "Agy Pi Flow"},
                 ]
             },
         },
@@ -851,7 +851,7 @@ TOOLS_SPEC: list[dict[str, Any]] = [
 ]
 
 TOOL_HANDLERS = {
-    "open_pi_monitor": tool_open_pi_monitor,
+    "open_pi_board": tool_open_pi_board,
     "poll_pi_progress": tool_poll_pi_progress,
     "list_pi_tasks": tool_list_pi_tasks,
     "clean_pi_logs": tool_clean_pi_logs,
@@ -859,10 +859,10 @@ TOOL_HANDLERS = {
 
 
 def _load_app_html() -> str:
-    override = os.environ.get("PI_EXEC_MONITOR_HTML")
+    override = os.environ.get("AGY_PI_FLOW_HTML") or os.environ.get("PI_EXEC_MONITOR_HTML")
     path = Path(override).expanduser() if override else DEFAULT_HTML_PATH
     if not path.is_file():
-        return "<!doctype html><html><body><h3>Pi Exec Monitor UI not built</h3></body></html>"
+        return "<!doctype html><html><body><h3>Agy Pi Flow Task Board UI not built</h3></body></html>"
     return path.read_text(encoding="utf-8", errors="replace")
 
 
@@ -894,7 +894,7 @@ def handle_request(req: dict[str, Any]) -> None:
             {
                 "protocolVersion": proto,
                 "capabilities": {"tools": {}, "resources": {}},
-                "serverInfo": {"name": "pi-exec-monitor", "version": "1.1.0"},
+                "serverInfo": {"name": "agy-pi-flow", "version": "1.2.0"},
             },
         )
         return
@@ -927,8 +927,8 @@ def handle_request(req: dict[str, Any]) -> None:
                 "resources": [
                     {
                         "uri": APP_URI,
-                        "name": "Pi Exec Monitor",
-                        "description": "Pi Web-style real-time monitor for /pi-exec tasks",
+                        "name": "Agy Pi Flow",
+                        "description": "Antigravity × Pi CLI live side-pane task board for /pi-exec workflows",
                         "mimeType": APP_MIME,
                         "_meta": {"ui": {"prefersBorder": False}},
                     }

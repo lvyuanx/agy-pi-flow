@@ -8,9 +8,9 @@ description: >-
 
 # Pi Exec 工作流（Antigravity 管理决策 + Pi CLI 全权执行）
 
-本技能内置于 `pi-exec-monitor` 插件，定义 Antigravity 与本机 Pi CLI（`pi`）协同完成开发、排错与测试任务的严格闭环工作流，并联动侧边栏 **Pi Exec Monitor** 实现零 LLM Token 实时监控。
+本技能内置于 `agy-pi-flow`（**Agy Pi Flow**）插件，定义 Antigravity 与本机 Pi CLI（`pi`）协同完成开发、排错与测试任务的严格闭环工作流，并联动侧边栏 **Agy Pi Flow 任务看板** 实现零 LLM Token 实时追踪。
 
-- 执行脚本：[scripts/pi_exec.py](scripts/pi_exec.py)（安装后全局命令为 `pi-exec`，或通过 `python3 "$HOME/.gemini/config/plugins/pi-exec-monitor/skills/pi-exec/scripts/pi_exec.py"` 调用）
+- 执行脚本：[scripts/pi_exec.py](scripts/pi_exec.py)（安装后全局命令为 `pi-exec`，或通过 `python3 "$HOME/.gemini/config/plugins/agy-pi-flow/skills/pi-exec/scripts/pi_exec.py"` 调用）
 - 简报模板：[references/brief-template.md](references/brief-template.md)
 
 ## 一、核心原则
@@ -41,17 +41,17 @@ description: >-
   - 所有任务简报与编排产物落盘在 `<repo>/.ai/` 下；脚本首次创建 `.ai/` 时自动写入 `<repo>/.ai/.gitignore`（`*`），在不触碰仓库根 `.gitignore` 的前提下杜绝日志污染 `git status`。
   - 会话按 `slug` 隔离保存在 `<repo>/.ai/sessions/<slug>.json`，同时更新 `<repo>/.ai/pi_exec_session.json` 与 `~/.cache/pi-exec/last_run.json`。
 
-### 3. 实时进度可见性、侧边栏监控、双超时与熔断
-- **实时可见进度流与侧边栏监控**：
+### 3. 实时进度可见性、侧边栏任务看板、双超时与熔断
+- **实时可见进度流与侧边栏任务看板**：
   - `start`/`resume` 默认将单行精简进度实时 `flush` 到 `stderr`、`<brief_stem>.progress.log`、`<repo>/.ai/pi_exec_live.log`，并原子更新 `<repo>/.ai/pi_exec_live_state.json`，同时保持 `stdout` 为纯净紧凑 JSON。
-  - 派发 `start`/`resume` 后调用一次本插件提供的 `open_pi_monitor(repo="<repo>", slug="<slug>")`（server 名 `pi-exec-monitor_monitor`），自动在右侧边栏打开或刷新 **Pi Exec Monitor**（前端通过 App-Only 工具零 LLM Token 增量轮询进度）；用户也可随时从侧边栏 `+` 菜单或左侧导航栏打开。
+  - 派发 `start`/`resume` 后调用一次本插件提供的 `open_pi_board(repo="<repo>", slug="<slug>")`（server 名 `agy-pi-flow_board`），自动在右侧边栏打开或刷新 **Agy Pi Flow** 任务看板（前端通过 App-Only 工具零 LLM Token 增量轮询进度）；用户也可随时从侧边栏 `+` 菜单或左侧导航栏打开。
   - 终端场景也可直接运行 `pi-exec tail -f`（免传 `--repo`，跨仓库自动跟进）实时查看。
 - **双超时 + 预算熔断**：
   - `--timeout`（总硬超时，默认 `900` 秒）+ `--idle-timeout`（无活动卡死超时，默认 `180` 秒，`0` 关闭）。
   - `--max-turns`（默认 `40` 轮，`0` 关闭）+ `--max-cost`（美元成本上限，默认 `0` 不限）：在 Pi 试图继续工具循环超限时触发熔断（退出码 `6` / `status: "budget_exceeded"`），保留会话交由 Antigravity 复盘调整简报。
 - **异步派发与中途心跳播报**：
   - 派发 `start`/`resume` 时使用异步执行：`WaitMsBeforeAsync: 1000`，`NotificationTimeoutSeconds: 120`~`180`。
-  - 发出（并调用 `open_pi_monitor`）后立即停止调用工具等待通知，**严禁高频轮询**。
+  - 发出（并调用 `open_pi_board`）后立即停止调用工具等待通知，**严禁高频轮询**。
   - 若任务在 `NotificationTimeoutSeconds` 到达时仍在运行并触发系统提醒，Antigravity 可调用一次轻量的 `pi-exec tail --repo "<repo>" -n 8` 向用户简短播报进度后继续等待完成通知。
 - **会话复用**：同一计划的后续阶段、追问补充与返工修复，必须调用 `resume`（底层 `pi --session <session_id>`）复用同一 Pi 会话并强制锁定原 `provider`/`model`/`effort`（尝试修改即返回退出码 `2`）。
 
@@ -68,7 +68,7 @@ description: >-
 
 定义脚本命令（优先使用已安装的 `pi-exec`，否则使用插件目录路径）：
 ```bash
-PI_EXEC="$(command -v pi-exec || echo "python3 $HOME/.gemini/config/plugins/pi-exec-monitor/skills/pi-exec/scripts/pi_exec.py")"
+PI_EXEC="$(command -v pi-exec || echo "python3 $HOME/.gemini/config/plugins/agy-pi-flow/skills/pi-exec/scripts/pi_exec.py")"
 ```
 
 ### Step 1：解析参数、锁定模型与目标仓库
@@ -84,7 +84,7 @@ PI_EXEC="$(command -v pi-exec || echo "python3 $HOME/.gemini/config/plugins/pi-e
 ### Step 2：编写落盘任务简报（Round 1）
 参照 [references/brief-template.md](references/brief-template.md) 写入 `<repo>/.ai/pi_task_<slug>_r1.md`。写清目标、范围、禁止事项（不手动建 `.last.md`、不留敏感临时备份、未经要求不 `git commit`）、验证命令与精简 4 节回复格式。
 
-### Step 3：异步派发首轮任务（`start`）并打开侧边栏监控
+### Step 3：异步派发首轮任务（`start`）并打开侧边栏任务看板
 使用 `run_command` 异步派发（`WaitMsBeforeAsync: 1000`，`NotificationTimeoutSeconds: 120`~`180`）：
 ```bash
 $PI_EXEC start \
@@ -99,7 +99,7 @@ $PI_EXEC start \
   --max-turns 40
 ```
 - 只读调研/代码审查任务使用 `--sandbox read-only`（自动映射为 `--tools read,grep,find,ls`）；纯本地编码/审查且无需 MCP 工具时可附加 `--no-mcp` 降低启动耗时与系统提示词 Token 开销。
-- 若 `pi-exec-monitor_monitor` MCP 工具可用，派发后台命令后立即调用一次 `open_pi_monitor(repo="<repo>", slug="<slug>")` 自动弹出/刷新侧边栏实时监控面板（调用完毕后立刻停止调用其他工具等待后台任务完成通知）。
+- 若 `agy-pi-flow_board` MCP 工具可用，派发后台命令后立即调用一次 `open_pi_board(repo="<repo>", slug="<slug>")` 自动弹出/刷新侧边栏任务看板（调用完毕后立刻停止调用其他工具等待后台任务完成通知）。
 
 ### Step 4：中途进度播报、证据审查与循环返工（`resume`）
 1. **若收到“仍在运行”提醒**：执行一次 `$PI_EXEC tail --repo "<repo>" -n 8`，向用户简短播报当前阶段后继续等待完成通知。

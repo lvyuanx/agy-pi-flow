@@ -114,7 +114,7 @@ interface MonitorPayload {
   };
 }
 
-const app = new App({name: 'pi-exec-monitor', version: '1.1.0'}, {});
+const app = new App({name: 'agy-pi-flow', version: '1.2.0'}, {});
 
 const el = {
   statusDot: document.getElementById('statusDot')!,
@@ -863,7 +863,7 @@ function renderChrome(payload: MonitorPayload): void {
   if (tasks.length === 0) {
     const opt = document.createElement('option');
     opt.value = currentSlug || '';
-    opt.textContent = currentSlug || 'Pi Exec Monitor';
+    opt.textContent = currentSlug || 'Agy Pi Flow';
     el.taskSelect.appendChild(opt);
   } else {
     let found = false;
@@ -1032,7 +1032,7 @@ el.cleanBtn.addEventListener('click', async () => {
 el.sendBtn.addEventListener('click', async () => {
   if (!canMessage || !currentPayload?.state) return;
   const st = currentPayload.state;
-  const msg = `请查看 Pi Exec Monitor 当前任务（repo=${currentRepo}, slug=${st.slug}, round=${st.round}, status=${st.status}）的最新进展，并决定下一步操作。`;
+  const msg = `请查看 Agy Pi Flow 任务看板当前任务（repo=${currentRepo}, slug=${st.slug}, round=${st.round}, status=${st.status}）的最新进展，并决定下一步操作。`;
   try {
     await app.sendMessage({role: 'user', content: [{type: 'text', text: msg}]});
     showToast('已发送到对话');
