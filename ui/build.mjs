@@ -8,7 +8,7 @@ const rootDir = path.resolve(__dirname, '..');
 const srcDir = path.join(__dirname, 'src');
 const distDir = path.join(__dirname, 'dist');
 
-let appVersion = '1.6.2';
+let appVersion = '1.7.0';
 try {
   const manifest = JSON.parse(fs.readFileSync(path.join(rootDir, 'plugin.json'), 'utf-8'));
   if (typeof manifest?.version === 'string' && manifest.version.trim()) {
