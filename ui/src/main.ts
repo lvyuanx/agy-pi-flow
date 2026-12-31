@@ -39,7 +39,22 @@ interface DiffFile {
   binary?: boolean;
 }
 
+interface AgentIdentity {
+  id: string; name: string; color: string; sandbox: string; builtin?: boolean;
+  routing_mode?: string; routing_reason?: string; mutation_violation?: boolean; mutation_check_skipped?: boolean;
+}
+interface Agent extends AgentIdentity {
+  enabled: boolean; auto_select: boolean; model_mode: 'inherit' | 'pinned'; provider?: string | null; model?: string | null;
+  effort: string; description: string; developer_instructions: string; no_mcp?: boolean | null;
+  updated_at?: string | null;
+  budget?: Record<string, number>; customized_fields?: string[]; resolved?: ExecConfig & {available?: boolean; effort_adjusted?: boolean};
+}
+interface PipelineStage {
+  slug: string; stage: string; agent_name?: string; agent_color?: string; status: string; running: boolean;
+}
 interface ChatRound {
+  mutation_violation?: boolean; mutation_check_skipped?: boolean;
+  agent?: AgentIdentity | null; pipeline?: {id: string; stage: string} | null;
   round: number;
   command: string;
   status: string;
@@ -98,6 +113,7 @@ interface ActiveRunRow {
 }
 
 interface ExecConfig {
+  agents_summary?: {enabled: number; total: number; auto_selectable: number; builtin_deleted_count: number};
   provider?: string | null; model?: string | null; full_id?: string | null; effort?: string;
   source?: string; valid?: boolean; warning?: string | null; stale_config?: boolean;
   has_global?: boolean; has_repo_override?: boolean; env_overridden?: boolean;
@@ -107,6 +123,8 @@ interface ConfigModel {
   max_out?: string | number; thinking?: boolean; images?: boolean; thinking_level_map?: Record<string, string> | null;
 }
 interface ConfigSnapshot {
+  conflict?: boolean; config_corrupted?: boolean; config_warning?: string;
+  agents?: Agent[]; deleted_builtins?: {id: string; name: string}[];
   ok?: boolean; error?: string; repo?: string | null; config_path?: string;
   global_config?: ExecConfig | null; repo_config?: ExecConfig | null;
   repo_overrides?: Record<string, ExecConfig>; env_override?: Record<string, unknown> | boolean;
@@ -116,7 +134,9 @@ interface ConfigSnapshot {
 }
 
 interface MonitorPayload {
+  pipeline_stages?: PipelineStage[];
   exec_config?: ExecConfig;
+  unbound?: boolean; unbound_running_count?: number;
   task_usage?: Usage;
   repo_usage?: Usage;
   context?: {used: number; capacity: number | null; percent: number | null} | null;
@@ -206,7 +226,9 @@ interface UpdateInstallResult {
 
 const app = new App({name: 'agy-pi-flow', version: APP_VERSION}, {});
 
+const byId = <T extends HTMLElement = HTMLElement>(id: string) => document.getElementById(id) as T;
 const el = {
+  pipelineBar: byId('pipelineBar'), pillAgents: byId('pillAgents'),
   taskPill: document.getElementById('taskPill')!,
   statusDot: document.getElementById('statusDot')!,
   taskSelect: document.getElementById('taskSelect') as HTMLSelectElement,
@@ -269,11 +291,14 @@ const el = {
 let currentRepo: string | null = null;
 let currentSlug: string | null = null;
 let currentConversationId: string | null = null;
+let boundConversationId: string | null = null;
+let boundRepo: string | null = null;
+let isGlobalSurface = false;
 let receivedToolTarget = false;
 let initTimer: number | null = null;
 let currentPayload: MonitorPayload | null = null;
 let activeView: 'chat' | 'files' = 'chat';
-let autoFollow = true;
+let autoFollow = false;
 let pollingTimer: number | null = null;
 let pollSeq = 0;
 let lastSuccessAt: number | null = null;
@@ -316,6 +341,12 @@ const UPDATE_CHECK_INTERVAL_MS = 30 * 60 * 1000;
 
 function taskKey(repo: string | null = currentRepo, slug: string | null = currentSlug): string {
   return `${repo || ''}::${slug || 'default'}`;
+}
+
+function setAutoFollowUi(on: boolean): void {
+  autoFollow = on;
+  el.autoFollowBtn.classList.toggle('on', on);
+  el.autoFollowBtn.setAttribute('aria-pressed', on ? 'true' : 'false');
 }
 
 function patchChildren(parent: Node, next: Node): void {
@@ -908,12 +939,13 @@ async function loadStepDetail(step: StepItem, roundKey: string, round: number): 
   if (pending) return pending;
   const repo = currentRepo;
   const slug = currentSlug;
+  const conversationId = currentConversationId;
   detailPollPayloads.set(key, currentPayload);
   const request = (async () => {
-    const result = await app.callServerTool({name: 'get_tool_detail', arguments: {repo, slug, round, call_id: step.id}});
+    const result = await app.callServerTool({name: 'get_tool_detail', arguments: {repo, slug, round, call_id: step.id, conversation_id: conversationId || undefined}});
     const detail = (result?.structuredContent as {step?: StepItem} | undefined)?.step;
     if (result?.isError || !detail) throw new Error('无法读取详情');
-    if (taskKey(repo, slug) !== taskKey()) throw new Error('任务已切换');
+    if (repo !== currentRepo || slug !== currentSlug || conversationId !== currentConversationId) throw new Error('任务已切换');
     detailCache.set(key, detail);
     detailVersions.set(key, (detailVersions.get(key) || 0) + 1);
     return detail;
@@ -1096,7 +1128,7 @@ function renderStep(step: StepItem, roundKey: string, idx: number, round = Numbe
 
 function renderChat(payload: MonitorPayload): void {
   const rounds = payload.rounds || [];
-  const nextTaskKey = taskKey();
+  const nextTaskKey = currentConversationId ? `${JSON.stringify(currentConversationId)}::${taskKey()}` : taskKey();
   const switching = renderedTaskKey !== nextTaskKey;
   if (switching && renderedTaskKey) taskScroll.set(renderedTaskKey, {top: el.scrollArea.scrollTop, atBottom: isNearBottom()});
   const savedScroll = switching ? taskScroll.get(nextTaskKey) : undefined;
@@ -1105,8 +1137,28 @@ function renderChat(payload: MonitorPayload): void {
   const nextChat = document.createElement('div');
 
   if (rounds.length === 0) {
-    nextChat.innerHTML =
-      '<div class="empty-state"><h3>等待 /pi-exec 任务</h3><p>在 Antigravity 对话中发送 <code>/pi-exec &lt;计划&gt;</code>，这里将以 Pi Web 对话形式实时展示执行过程与结果。</p></div>';
+    if (payload.unbound) {
+      const empty = document.createElement('div'); empty.className = 'empty-state';
+      empty.innerHTML = '<h3>当前会话尚未运行 /pi-exec 任务</h3><p>侧边栏面板已按会话隔离，不会显示其他会话或项目的任务。<br/>在左侧对话中发送 <code>/pi-exec &lt;计划&gt;</code>，将自动绑定并实时展示本会话进度。</p>';
+      const count = Number(payload.unbound_running_count || 0);
+      if (Number.isSafeInteger(count) && count > 0) {
+        const hint = document.createElement('div'); hint.className = 'empty-follow';
+        const label = document.createElement('span'); label.textContent = `检测到后台有 ${count} 个正在运行的任务`;
+        const follow = document.createElement('button'); follow.type = 'button'; follow.className = 'detail-load';
+        follow.textContent = '一键开启跟随查看';
+        follow.addEventListener('click', () => changeAutoFollow(true));
+        hint.append(label, follow); empty.appendChild(hint);
+      }
+      nextChat.appendChild(empty);
+    } else if (payload.pinned_conversation) {
+      const slugTitle = payload.slug ? ` · 准备任务 ${escapeHtml(payload.slug)}` : '';
+      const repoLine = payload.repo ? `当前仓库：<code>${escapeHtml(repoBasename(payload.repo))}</code><br/>` : '';
+      nextChat.innerHTML =
+        `<div class="empty-state"><h3>已绑定当前会话${slugTitle}</h3><p>${repoLine}正在等待 <code>/pi-exec</code> 派发启动，启动后将自动实时展示本会话进度。</p></div>`;
+    } else {
+      nextChat.innerHTML =
+        '<div class="empty-state"><h3>等待 /pi-exec 任务</h3><p>在 Antigravity 对话中发送 <code>/pi-exec &lt;计划&gt;</code>，这里将以 Pi Web 对话形式实时展示执行过程与结果。</p></div>';
+    }
   }
 
   for (const r of rounds) {
@@ -1210,6 +1262,15 @@ function renderChat(payload: MonitorPayload): void {
     const model = document.createElement('span');
     model.className = 'pi-name'; model.textContent = r.model_display || 'PI AGENT';
     identity.append(orb, model);
+    if (r.agent) {
+      const a = r.agent;
+      const mode = ({auto: '自动路由', explicit: '显式指定', pipeline: '流水线', direct: '直接执行'} as Record<string,string>)[a.routing_mode || ''];
+      const badge = roleLabel(a.name, a.color, 'agent-badge');
+      const tooltip = [`@${a.id}`, sandboxNames[a.sandbox] || a.sandbox, mode, a.routing_reason].filter(Boolean).join(' · ');
+      badge.setAttribute('title', tooltip);
+      badge.setAttribute('aria-label', `${a.name}：${tooltip}`);
+      identity.appendChild(badge);
+    }
     if (r.effort) {
       const effort = document.createElement('span');
       effort.className = 'effort-tag'; effort.textContent = `· ${r.effort}`;
@@ -1221,6 +1282,8 @@ function renderChat(payload: MonitorPayload): void {
       tone = 'live';
       const dot = document.createElement('span'); dot.className = 'status-dot running'; dot.setAttribute('aria-hidden', 'true');
       status.append(dot, document.createTextNode(r.active_tool?.name ? `执行 ${r.active_tool.name}…` : '思考中…'));
+    } else if (r.status === 'mutation_violation') {
+      tone = 'err'; status.textContent = '⚠ 越权改动';
     } else if (r.model_confirmed === false) {
       tone = 'err'; status.textContent = '✗ 漂移';
     } else if (r.status !== 'ok' || r.error_message || r.head_changed) {
@@ -1319,11 +1382,25 @@ function renderChat(payload: MonitorPayload): void {
       cardBody.appendChild(typing);
     }
 
-    if (r.error_message) {
+    if (r.mutation_violation === true || r.agent?.mutation_violation === true || r.status === 'mutation_violation') {
+      const warning = document.createElement('div'); warning.className = 'inline-alert err';
+      warning.dataset.patchKey = 'mutation-warning'; warning.setAttribute('role', 'alert');
+      warning.textContent = '检测到只读或审验智能体越权改动仓库，已禁止自动续跑，请核查改动清单。';
+      cardBody.appendChild(warning);
+    }
+    if (r.mutation_check_skipped === true || r.agent?.mutation_check_skipped === true) {
+      const notice = document.createElement('div'); notice.className = 'inline-alert warn';
+      notice.dataset.patchKey = 'mutation-skipped';
+      notice.textContent = '本次未能完整执行写入审计：仓库不支持 Git 核验，或未取得完整的前后快照。';
+      cardBody.appendChild(notice);
+    }
+    if (r.error_message || r.status === 'mutation_violation') {
       const errBox = document.createElement('div');
       errBox.className = 'inline-alert err';
       errBox.dataset.patchKey = 'error';
-      errBox.textContent = `${r.status.toUpperCase()}：${r.error_message}`;
+      errBox.textContent = r.status === 'mutation_violation'
+        ? `越权改动，已阻断执行：${r.error_message || [...(r.files_changed || []), r.head_changed ? 'HEAD 变更' : ''].filter(Boolean).join('、') || '请检查仓库变更'}`
+        : `${r.status.toUpperCase()}：${r.error_message}`;
       cardBody.appendChild(errBox);
     }
 
@@ -1429,6 +1506,10 @@ function renderChat(payload: MonitorPayload): void {
   updateScrollButton();
 }
 
+function diffCount(value: unknown): number {
+  return typeof value === 'number' && Number.isSafeInteger(value) && value >= 0 ? value : 0;
+}
+
 function renderFiles(payload: MonitorPayload): void {
   const c = el.viewFiles;
   c.innerHTML = '';
@@ -1449,7 +1530,7 @@ function renderFiles(payload: MonitorPayload): void {
   const diffFiles = st.diff_stat?.files || [];
   const h1 = document.createElement('div');
   h1.className = 'section-head';
-  h1.textContent = `Git 改动文件 (${diffFiles.length} · +${st.diff_stat?.total_added || 0} / -${st.diff_stat?.total_deleted || 0})`;
+  h1.textContent = `Git 改动文件 (${diffFiles.length} · +${diffCount(st.diff_stat?.total_added)} / -${diffCount(st.diff_stat?.total_deleted)})`;
   c.appendChild(h1);
 
   if (diffFiles.length === 0) {
@@ -1473,7 +1554,9 @@ function renderFiles(payload: MonitorPayload): void {
       if (f.binary) {
         dSpan.textContent = 'binary';
       } else {
-        dSpan.innerHTML = `<span class="diff-add">+${f.added ?? 0}</span><span class="diff-del">-${f.deleted ?? 0}</span>`;
+        const added = document.createElement('span'); added.className = 'diff-add'; added.textContent = `+${diffCount(f.added)}`;
+        const deleted = document.createElement('span'); deleted.className = 'diff-del'; deleted.textContent = `-${diffCount(f.deleted)}`;
+        dSpan.append(added, deleted);
       }
       btn.append(pSpan, dSpan);
       btn.addEventListener('click', () => void openFileInSidePane(f.path));
@@ -1541,6 +1624,7 @@ function formatTaskStatus(status: string | undefined): {icon: string; label: str
   if (s === 'ok') return {icon: '✓', label: '完成'};
   if (s === 'timeout') return {icon: '⏱', label: '超时'};
   if (s === 'fallback') return {icon: '⚠', label: '限流'};
+  if (s === 'mutation_violation') return {icon: '⚠', label: '越权改动'};
   if (s === 'budget_exceeded') return {icon: '⚠', label: '熔断'};
   if (s === 'interrupted') return {icon: '⚠', label: '中断'};
   if (s === 'error' || s === 'model_mismatch') return {icon: '✗', label: '报错'};
@@ -1666,7 +1750,7 @@ function renderRoundNav(payload: MonitorPayload): void {
     if (rStatus === 'running') btn.classList.add('running');
     else if (rStatus === 'ok') btn.classList.add('ok');
     else if (rStatus === 'timeout' || rStatus === 'fallback' || rStatus === 'budget_exceeded' || rStatus === 'interrupted') btn.classList.add('warn');
-    else if (rStatus === 'error' || rStatus === 'model_mismatch') btn.classList.add('err');
+    else if (rStatus === 'mutation_violation' || rStatus === 'error' || rStatus === 'model_mismatch') btn.classList.add('err');
     const st = formatTaskStatus(rStatus);
     const dot = document.createElement('span');
     dot.className = 'round-pill-dot';
@@ -1714,8 +1798,16 @@ function renderBottomTelemetry(payload: MonitorPayload): void {
   if (!currentRepo) {
     el.bottomGlow.className = 'bottom-glow-fill';
     el.bottomGlow.style.width = '0%';
-    el.bottomMeta.innerHTML = '<span class="ft-idle">等待 /pi-exec 任务…</span>';
+    el.bottomMeta.innerHTML = `<span class="ft-idle">${payload.unbound ? '当前会话等待 /pi-exec 任务…' : '等待 /pi-exec 任务…'}</span>`;
     el.bottomMeta.title = '';
+    return;
+  }
+  if (!st && payload.pinned_conversation) {
+    const repoName = repoBasename(currentRepo);
+    el.bottomGlow.className = 'bottom-glow-fill';
+    el.bottomGlow.style.width = '0%';
+    el.bottomMeta.innerHTML = `<span class="ft-idle">已绑定本会话 · ${escapeHtml(repoName)} · 等待启动…</span>`;
+    el.bottomMeta.title = currentRepo;
     return;
   }
 
@@ -1827,7 +1919,7 @@ function renderChrome(payload: MonitorPayload): void {
       ? 'ok'
       : s === 'timeout' || s === 'fallback' || s === 'budget_exceeded' || s === 'interrupted'
         ? 'warn'
-        : s === 'error' || s === 'model_mismatch'
+        : s === 'mutation_violation' || s === 'error' || s === 'model_mismatch'
           ? 'err'
           : '';
   el.statusDot.className = tone ? `status-dot ${tone}` : 'status-dot';
@@ -1864,17 +1956,28 @@ function renderChrome(payload: MonitorPayload): void {
 
   // Populate task selector with status tags & unread markers
   el.taskSelect.innerHTML = '';
-  const running = [...new Map((payload.active_runs || []).filter(r => r.running)
+  if (payload.unbound) {
+    const opt = document.createElement('option');
+    opt.value = '';
+    opt.textContent = '当前会话 · 等待任务';
+    opt.selected = true;
+    el.taskSelect.appendChild(opt);
+    renderRoundNav(payload);
+    renderBottomTelemetry(payload);
+    return;
+  }
+  const scopedRuns = (payload.active_runs || []).filter(r => !currentConversationId || !r.conversation_id || r.conversation_id === currentConversationId);
+  const running = [...new Map(scopedRuns.filter(r => r.running)
     .map(r => [taskKey(r.repo, r.slug), r])).values()];
   const showRunning = running.length > 1 || running.some(r => r.repo !== currentRepo);
-  const otherRecent = [...new Map((payload.active_runs || [])
+  const otherRecent = [...new Map(scopedRuns
     .filter(r => !r.running && r.repo !== currentRepo)
     .map(r => [taskKey(r.repo, r.slug), r])).values()].slice(0, 8);
   const grouped = showRunning || otherRecent.length > 0;
   let taskOptions: HTMLElement = el.taskSelect;
   if (showRunning) {
     const liveGroup = document.createElement('optgroup');
-    liveGroup.label = '正在运行（全部会话）';
+    liveGroup.label = currentConversationId ? '正在运行（当前会话）' : '正在运行（全部会话）';
     for (const r of running) {
       const opt = document.createElement('option');
       opt.value = taskKey(r.repo, r.slug);
@@ -1904,7 +2007,12 @@ function renderChrome(payload: MonitorPayload): void {
   if (tasks.length === 0) {
     const opt = document.createElement('option');
     opt.value = currentSlug || '';
-    opt.textContent = currentSlug || 'Agy Pi Flow';
+    if (payload.pinned_conversation) {
+      const repoPrefix = currentRepo ? `[${repoBasename(currentRepo)}] ` : '';
+      opt.textContent = currentSlug ? `${repoPrefix}${currentSlug} · 准备中` : `${repoPrefix}当前会话 · 等待任务`;
+    } else {
+      opt.textContent = currentSlug || 'Agy Pi Flow';
+    }
     opt.selected = true;
     taskOptions.appendChild(opt);
   } else {
@@ -1924,7 +2032,7 @@ function renderChrome(payload: MonitorPayload): void {
     if (!found && currentSlug) {
       const opt = document.createElement('option');
       opt.value = currentSlug;
-      opt.textContent = `● ${currentSlug} · live [运行中]`;
+      opt.textContent = payload.state ? `● ${currentSlug} · live [运行中]` : `○ ${currentSlug} · 准备中`;
       opt.selected = true;
       taskOptions.prepend(opt);
     }
@@ -1934,22 +2042,57 @@ function renderChrome(payload: MonitorPayload): void {
   renderBottomTelemetry(payload);
 }
 
+const sandboxNames: Record<string, string> = {'read-only':'只读', audit:'审验', 'workspace-write':'读写'};
+const roleColors = {indigo:'靛蓝', emerald:'翠绿', amber:'琥珀', cyan:'青蓝', rose:'玫红', violet:'紫罗兰', slate:'岩灰'};
+function roleLabel(name: string, color = 'slate', css = '') {
+  const label = document.createElement('span');
+  label.className = `role-dot ${css}`.trim();
+  label.dataset.color = Object.hasOwn(roleColors, color) ? color : 'slate';
+  label.textContent = name;
+  return label;
+}
+let stageSignature = '';
+function renderPipeline(payload: MonitorPayload) {
+  const stages = payload.pipeline_stages || [];
+  const signature = JSON.stringify([payload.repo, payload.slug, stages.map(s => [s.slug,s.stage,s.agent_name,s.agent_color,s.running,s.status])]);
+  if (stageSignature === signature) return;
+  stageSignature = signature;
+  el.pipelineBar.hidden = stages.length < 2;
+  el.pipelineBar.replaceChildren();
+  if (el.pipelineBar.hidden) return;
+  for (const stage of stages) {
+    const btn = document.createElement('button');
+    const icon = stage.running ? '●' : stage.status === 'ok' ? '✓' : ['idle','pending','queued'].includes(stage.status) ? '○' : '✗';
+    const name = stage.agent_name || stage.stage || stage.slug;
+    btn.className = 'pipeline-stage' + (icon === '✗' ? ' failed' : '');
+    btn.title = `${name} · ${stage.stage} · ${formatTaskStatus(stage.status).label}`;
+    btn.setAttribute('aria-label', btn.title);
+    if (stage.slug === payload.slug) btn.setAttribute('aria-current','step');
+    btn.append(roleLabel(name, stage.agent_color), icon);
+    btn.addEventListener('click', () => selectTask(stage.slug));
+    el.pipelineBar.appendChild(btn);
+  }
+}
+
 function applyPayload(payload: MonitorPayload | undefined, force = false): void {
   if (!payload) return;
   currentPayload = payload;
   if (payload.repo !== undefined) currentRepo = payload.repo || null;
   if (payload.slug !== undefined) currentSlug = payload.slug || null;
-  if (payload.pinned_conversation && payload.conversation_id) currentConversationId = payload.conversation_id;
-  if (payload.pinned_slug || payload.pinned_repo || payload.pinned_conversation) {
-    autoFollow = false;
-    el.autoFollowBtn.classList.remove('on');
-    el.autoFollowBtn.setAttribute('aria-pressed', 'false');
+  if (payload.pinned_conversation && payload.conversation_id) {
+    currentConversationId = payload.conversation_id;
+    boundConversationId = payload.conversation_id;
+    if (payload.repo) boundRepo = payload.repo;
+  }
+  if (payload.pinned_slug || payload.pinned_repo || payload.pinned_conversation || (payload.unbound && !isGlobalSurface)) {
+    setAutoFollowUi(false);
   }
 
   // Cheap signature check to avoid unnecessary DOM rebuilds when idle
-  const sig = JSON.stringify({repo: payload.repo, slug: payload.slug, state: payload.state, rounds: payload.rounds, tasks: payload.tasks_summary});
+  const sig = JSON.stringify({unbound: payload.unbound, unbound_running_count: payload.unbound_running_count, repo: payload.repo, slug: payload.slug, conversation_id: payload.conversation_id, state: payload.state, rounds: payload.rounds, tasks: payload.tasks_summary});
 
   renderChrome(payload);
+  renderPipeline(payload);
   renderConfigPill(payload.exec_config);
   if (force || sig !== lastRenderSignature || payload.state?.running) {
     lastRenderSignature = sig;
@@ -1976,7 +2119,11 @@ async function pollOnce(force = false, notify = false): Promise<void> {
     if (!isCurrent()) return;
     const payload = res?.structuredContent as MonitorPayload | undefined;
     if (res?.isError || !payload) throw new Error('无有效看板数据');
-    if (!follow && ((repo && payload.repo !== repo) || (slug && payload.slug !== slug))) {
+    if (!follow && (
+      (repo && payload.repo !== repo)
+      || (slug && payload.slug !== slug)
+      || (conversation && payload.conversation_id && payload.conversation_id !== conversation)
+    )) {
       throw new Error('返回任务与当前选择不一致');
     }
     lastSuccessAt = Date.now();
@@ -1999,7 +2146,11 @@ async function pollOnce(force = false, notify = false): Promise<void> {
 
 function scheduleNextPoll(): void {
   if (pollingTimer !== null) window.clearTimeout(pollingTimer);
-  const delay = currentPayload?.state?.running ? 1000 : 3500;
+  const delay = currentPayload?.state?.running
+    ? 1000
+    : currentPayload?.pinned_conversation && !currentPayload?.has_data
+      ? 1500
+      : 3500;
   pollingTimer = window.setTimeout(() => void pollOnce(false), delay);
 }
 
@@ -2030,8 +2181,11 @@ function renderConfigPill(config?: ExecConfig): void {
   const stale = value.valid === false || value.stale_config || (same && known.valid === false);
   el.configPillText.textContent = label;
   el.configPillSource.textContent = sources[value.source || ''] || '默认';
-  el.configPillBtn.classList.toggle('warn', !!stale);
-  el.configPillBtn.title = `${label} · ${el.configPillSource.textContent}${warning ? ` · ${warning}` : ''}`;
+  const summary = value.agents_summary;
+  const staleAgent = configRepo === currentRepo && summary?.enabled !== 0 && configSnapshot?.agents?.some(a => a.enabled && a.resolved?.stale_config);
+  el.pillAgents.textContent = summary ? (summary.enabled ? `${summary.enabled} 智能体` : '智能体已全禁用') : '';
+  el.configPillBtn.classList.toggle('warn', !!(stale || staleAgent));
+  el.configPillBtn.title = [label, el.configPillSource.textContent, el.pillAgents.textContent, warning, staleAgent && '智能体绑定模型已失效'].filter(Boolean).join(' · ');
   el.configPillBtn.setAttribute('aria-label', `默认执行配置：${el.configPillBtn.title}，点击设置`);
 }
 
@@ -2042,6 +2196,7 @@ function selectedConfigModel(): ConfigModel | undefined {
 function setConfigBusy(busy: boolean): void {
   configBusy = busy;
   el.settingsModal.setAttribute('aria-busy', String(busy));
+  ui.grid.disabled = busy || !configSnapshot;
   el.configFields.disabled = busy || !configSnapshot;
   el.configGlobalTab.disabled = busy;
   el.configRepoTab.disabled = busy || !configRepo;
@@ -2083,14 +2238,18 @@ function renderConfigEfforts(): void {
   const mapped = model?.thinking_level_map?.[configEffort];
   el.configEffortHint.textContent = model?.thinking === false ? '此模型不支持推理，深度已锁定为关闭。' :
     mapped && mapped !== configEffort ? `此模型会将 ${configEffort} 映射为 ${mapped}。` : '推理深度仅用于后续新任务，当前任务保持原配置。';
-  el.configCapabilities.replaceChildren();
-  if (model) {
-    for (const label of [`上下文 ${model.context || '未知'}`, `最大输出 ${model.max_out || '未知'}`, model.thinking ? '支持推理' : '无推理', model.images ? '支持图片' : '仅文本']) {
-      const tag = document.createElement('span'); tag.textContent = label; el.configCapabilities.appendChild(tag);
-    }
-  }
+  renderCapabilities(el.configCapabilities, model);
   el.configPreview.textContent = model ? `${model.full_id}:${configEffort}` : '请先选择可用模型';
   el.configSaveBtn.disabled = configBusy || !model;
+}
+
+function renderCapabilities(container: HTMLElement, model?: ConfigModel) {
+  container.replaceChildren();
+  if (model) {
+    for (const label of [`上下文 ${model.context || '未知'}`, `最大输出 ${model.max_out || '未知'}`, model.thinking ? '支持推理' : '无推理', model.images ? '支持图片' : '仅文本']) {
+      const tag = document.createElement('span'); tag.textContent = label; container.appendChild(tag);
+    }
+  }
 }
 
 function renderConfigModels(preferred?: string): void {
@@ -2137,7 +2296,8 @@ function renderConfigForm(): void {
     ? [['PI_EXEC_DEFAULT_MODEL', env.model], ['PI_EXEC_DEFAULT_EFFORT', env.effort]].filter(([, value]) => !!value).map(([name, value]) => `${name}=${value}`).join('；') : '';
   el.configEnvNotice.textContent = `环境变量正在覆盖默认配置${envDetails ? `：${envDetails}` : ''}。保存后配置会保留，移除环境变量后生效。`;
   const selectedMissing = saved?.model && !configSnapshot.models.some(model => model.provider === saved.provider && model.model === saved.model);
-  const warning = selectedMissing ? '已保存的账号或模型已不可用，请重新选择并保存，或清除该覆盖。' : configSnapshot.effective.warning;
+  const warning = [configSnapshot.config_warning || (configSnapshot.config_corrupted ? '配置文件已损坏，请备份并修复后再保存。' : ''),
+    selectedMissing ? '已保存的账号或模型已不可用，请重新选择并保存，或清除该覆盖。' : configSnapshot.effective.warning].filter(Boolean).join(' ');
   el.configWarning.hidden = !warning && configSnapshot.effective.valid !== false;
   el.configWarning.textContent = warning || (configSnapshot.effective.valid === false ? '当前默认配置不可用，请重新选择账号与模型。' : '');
   const inheritance = configScope === 'repo' && !saved && !warning && configSnapshot.effective.valid !== false
@@ -2148,9 +2308,11 @@ function renderConfigForm(): void {
 }
 
 function closeConfigModal(): void {
-  ++configRequest;
-  el.settingsModal.close();
-  configReturnFocus?.focus();
+  protectDraft(() => {
+    ++configRequest;
+    el.settingsModal.close();
+    configReturnFocus?.focus();
+  });
 }
 
 async function loadConfig(refreshModels = false): Promise<void> {
@@ -2168,15 +2330,21 @@ async function loadConfig(refreshModels = false): Promise<void> {
     validatedConfig = {repo, effective: snapshot.effective};
     if (repo === currentRepo) renderConfigPill(snapshot.effective);
     renderConfigForm();
+    renderAgentList();
+    if (editingAgent?.id) syncAgentDraft(snapshot.agents?.find(a => a.id === editingAgent?.id));
+    else if (editingAgent) renderAgentModels(true);
+    else if (!byId('agentsPanel').hidden) editAgent(snapshot.agents?.[0], false);
+    if (!editingAgent?.id || snapshot.agents?.some(a => a.id === editingAgent?.id)) ui.status.textContent = '';
   } catch (error) {
     if (request !== configRequest || !el.settingsModal.open) return;
-    el.configStatus.textContent = error instanceof Error ? error.message : '无法读取配置，请重试。';
+    ui.status.textContent = el.configStatus.textContent = error instanceof Error ? error.message : '无法读取配置，请重试。';
   } finally {
     if (request === configRequest) setConfigBusy(false);
   }
 }
 
 function openConfigModal(): void {
+  if (el.settingsModal.open) return;
   configReturnFocus = document.activeElement as HTMLElement | null;
   configRepo = currentRepo;
   configScope = configRepo && (currentPayload?.exec_config?.has_repo_override || currentPayload?.exec_config?.source === 'repo') ? 'repo' : 'global';
@@ -2184,6 +2352,12 @@ function openConfigModal(): void {
   lastThinkingEffort = 'low';
   effortLockedOff = false;
   configSnapshot = null;
+  editingAgent = null;
+  dirtyFields.clear(); clearDraftPrompt(); byId('agentConflict').hidden = true;
+  ui.status.textContent = '';
+  ui.grid.classList.remove('editing');
+  showAgentTab(false);
+  renderAgentList();
   el.configProvider.replaceChildren(); el.configModel.replaceChildren();
   el.configEfforts.replaceChildren(); el.configCapabilities.replaceChildren();
   el.configPreview.textContent = '正在读取配置…';
@@ -2227,6 +2401,386 @@ async function saveConfig(action: 'set' | 'reset'): Promise<void> {
     if (request === configRequest) setConfigBusy(false);
   }
 }
+
+// Keep raw input in native controls, and rebase only fields the user has not edited.
+const agentInput = (id: string) => byId<HTMLInputElement>(id);
+const button = (id: string) => byId<HTMLButtonElement>(id);
+const ui = {
+  tabs: [button('defaultsTab'), button('agentsTab')], count: byId('agentCount'),
+  grid: byId<HTMLFieldSetElement>('agentGrid'), editor: byId('agentEditor'), list: byId('agentList'),
+  status: byId('agentStatus'), warning: byId('agentWarning'), restore: button('agentRestore'),
+  name: agentInput('agentName'), id: agentInput('agentId'), enabled: agentInput('agentEnabled'), auto: agentInput('agentAuto'),
+  colors: byId('agentColors'), provider: byId<HTMLSelectElement>('agentProvider'), model: byId<HTMLSelectElement>('agentModel'),
+  inherit: button('agentInherit'), pinned: button('agentPinned'), efforts: byId('agentEfforts'),
+  sandbox: byId<HTMLSelectElement>('agentSandbox'), mcp: byId<HTMLSelectElement>('agentMcp'),
+  description: byId<HTMLTextAreaElement>('agentDescription'), guide: byId<HTMLTextAreaElement>('agentGuide'),
+  expand: button('agentExpand'), remove: button('agentDelete'), reset: button('agentReset'), copy: button('agentCopy'),
+  save: button('agentSave'), cancel: button('agentCancel'), back: button('agentBack'), create: button('agentNew'),
+};
+const budgetFields = {timeout: agentInput('agentTimeout'), idle_timeout: agentInput('agentIdle'), max_turns: agentInput('agentTurns'), max_cost: agentInput('agentCost')};
+let editingAgent: Agent | null = null;
+const dirtyFields = new Set<string>();
+function trackDraft(key: string, differs: boolean) {
+  if (differs) dirtyFields.add(key);
+  else dirtyFields.delete(key);
+}
+let pendingDraftAction: (() => void) | null = null;
+let draftReturnFocus: HTMLElement | null = null;
+function clearDraftPrompt() {
+  pendingDraftAction = null;
+  byId('agentDraftPrompt').hidden = true;
+}
+function protectDraft(action: () => void) {
+  if (!dirtyFields.size) {action(); return;}
+  if (!pendingDraftAction) draftReturnFocus = document.activeElement as HTMLElement | null;
+  pendingDraftAction = action;
+  byId('agentDraftPrompt').hidden = false;
+  button('agentKeepEditing').focus();
+}
+button('agentDiscardDraft').addEventListener('click', () => {
+  const action = pendingDraftAction;
+  clearDraftPrompt();
+  if (!action) return;
+  cancelAgent();
+  action();
+});
+button('agentKeepEditing').addEventListener('click', () => {clearDraftPrompt(); draftReturnFocus?.focus();});
+button('agentLoadLatest').addEventListener('click', () => void loadConfig(true));
+let agentColor = 'slate', agentEffort = 'medium', pinned = false, confirming = false;
+const isWide = () => window.matchMedia?.('(min-width: 560px)').matches ?? false;
+
+function confirmDelete(on = false) {
+  confirming = on;
+  ui.remove.classList.toggle('confirm', on);
+  ui.remove.textContent = on ? '确认删除？' : '删除';
+}
+function showAgentTab(on: boolean) {
+  confirmDelete();
+  ui.tabs.forEach((tab, i) => {
+    const active = i === Number(on);
+    tab.setAttribute('aria-selected', String(active)); tab.tabIndex = active ? 0 : -1;
+  });
+  byId('defaultsPanel').hidden = on;
+  byId('agentsPanel').hidden = !on;
+  el.settingsModal.classList.toggle('agents-open', on);
+  if (on && !editingAgent && configSnapshot) editAgent(configSnapshot.agents?.[0], false);
+}
+ui.tabs.forEach((tab, index) => {
+  const select = (next: number) => {
+    const action = () => {showAgentTab(next === 1); ui.tabs[next].focus();};
+    if (next === 0 && ui.tabs[1].getAttribute('aria-selected') === 'true') protectDraft(action);
+    else action();
+  };
+  tab.addEventListener('click', () => select(index));
+  tab.addEventListener('keydown', e => {
+    if (!['ArrowLeft', 'ArrowRight', 'Home', 'End'].includes(e.key)) return;
+    e.preventDefault();
+    const next = e.key === 'Home' ? 0 : e.key === 'End' ? 1 : 1-index;
+    select(next);
+  });
+});
+
+function renderAgentList() {
+  const rows = configSnapshot?.agents || [];
+  const enabled = rows.filter(a => a.enabled);
+  const stale = enabled.some(a => a.resolved?.stale_config);
+  ui.count.textContent = String(enabled.length);
+  ui.count.classList.toggle('stale', stale);
+  ui.count.setAttribute('aria-label', `已启用 ${enabled.length} 个${stale ? '，存在失效绑定' : ''}`);
+  const deleted = configSnapshot?.deleted_builtins?.length || 0;
+  ui.restore.hidden = !deleted;
+  ui.restore.textContent = `恢复内置 (${deleted})`;
+  ui.list.replaceChildren();
+  for (const a of rows) {
+    const card = document.createElement('div');
+    card.className = 'agent-card';
+    card.classList.toggle('disabled', !a.enabled);
+    card.classList.toggle('selected', editingAgent?.id === a.id);
+    const open = document.createElement('button'); open.className = 'agent-open';
+    open.setAttribute('aria-pressed', String(editingAgent?.id === a.id));
+    const title = document.createElement('strong'); title.append(roleLabel(a.name, a.color));
+    const id = document.createElement('code'); id.textContent = `@${a.id}`;
+    const meta = document.createElement('span');
+    meta.append(id, a.builtin ? ' · 内置' : '', a.customized_fields?.length ? ' · 已改' : '');
+    const model = document.createElement('span'); model.className = 'agent-model';
+    const r = a.resolved;
+    const modelName = a.model_mode === 'inherit' ? '继承默认' : `${a.provider}/${a.model}`;
+    const adjusted = inheritedEffortNotice(a);
+    model.textContent = `${r?.stale_config ? '⚠ 已失效 · ' : ''}${modelName} · ${adjusted || r?.effort || a.effort}`;
+    model.title = r?.warning || r?.full_id || modelName;
+    model.classList.toggle('stale', !!r?.stale_config);
+    const info = document.createElement('span');
+    info.textContent = [sandboxNames[a.sandbox], !a.auto_select && '仅 @调用', !a.enabled && '已禁用'].filter(Boolean).join(' · ');
+    const desc = document.createElement('span'); desc.textContent = a.description; desc.title = a.description;
+    open.append(title, meta, model, info, desc);
+    open.addEventListener('click', () => {
+      if (editingAgent?.id === a.id) {ui.grid.classList.add('editing'); ui.name.focus();}
+      else protectDraft(() => {
+        const selected = configSnapshot?.agents?.find(row => row.id === a.id);
+        if (selected) editAgent(selected);
+      });
+    });
+    const toggle = document.createElement('button'); toggle.className = 'agent-switch';
+    toggle.setAttribute('role', 'switch'); toggle.setAttribute('aria-checked', String(a.enabled));
+    toggle.setAttribute('aria-label', `启用 ${a.name}`);
+    toggle.addEventListener('click', () => void manageAgent('toggle', {id:a.id, enabled:!a.enabled}));
+    card.append(open, toggle); ui.list.appendChild(card);
+  }
+  if (!rows.length) ui.list.textContent = configSnapshot ? '暂无智能体。新建角色或恢复内置角色。' : '正在读取智能体…';
+}
+
+function editAgent(source?: Agent, detail = true) {
+  dirtyFields.clear(); clearDraftPrompt(); byId('agentConflict').hidden = true;
+  editingAgent = source || {id:'', name:'', color:'slate', sandbox:'workspace-write', enabled:true,
+    auto_select:true, model_mode:'inherit', effort:'medium', description:'', developer_instructions:''};
+  const a = editingAgent;
+  ui.grid.classList.toggle('editing', detail);
+  ui.status.textContent = '';
+  ui.editor.scrollTop = 0;
+  ui.name.value = a.name; ui.id.value = a.id; ui.id.readOnly = !!a.id;
+  byId('agentIdHint').hidden = !!a.id;
+  ui.enabled.checked = a.enabled; ui.auto.checked = a.auto_select;
+  ui.sandbox.value = a.sandbox; ui.mcp.value = a.no_mcp == null ? '' : String(a.no_mcp);
+  for (const [key, field] of Object.entries(budgetFields)) field.value = String(a.budget?.[key] ?? '');
+  byId<HTMLDetailsElement>('agentAdvanced').open = false;
+  ui.description.value = a.description; ui.guide.value = a.developer_instructions;
+  agentColor = a.color; agentEffort = a.effort; pinned = a.model_mode === 'pinned';
+  ui.reset.hidden = !a.builtin || !a.customized_fields?.length;
+  ui.copy.hidden = ui.remove.hidden = !a.id;
+  confirmDelete(); expandGuide(false); renderAgentList(); renderAgentModels(); renderBoundary(); countDraft();
+  for (const swatch of ui.colors.children) swatch.setAttribute('aria-pressed', String((swatch as HTMLElement).dataset.color === agentColor));
+  if (detail) ui.name.focus();
+}
+function inheritedEffortNotice(a: Agent) {
+  return a.model_mode === 'inherit' && a.effort !== 'off' && a.resolved?.effort_adjusted === true
+    ? `配置 ${a.effort} → 当前模型无推理，实际 off` : '';
+}
+
+function syncAgentDraft(latest?: Agent, syncEnabled = false) {
+  if (!latest) {
+    ui.status.textContent = '此智能体已不存在，草稿仍保留。可复制为新智能体。';
+    return;
+  }
+  editingAgent = latest;
+  if (syncEnabled) dirtyFields.delete('enabled');
+  const clean = (key: string) => !dirtyFields.has(key);
+  if (clean('name')) ui.name.value = latest.name;
+  if (clean('enabled')) ui.enabled.checked = latest.enabled;
+  if (clean('auto_select')) ui.auto.checked = latest.auto_select;
+  if (clean('sandbox')) ui.sandbox.value = latest.sandbox;
+  if (clean('no_mcp')) ui.mcp.value = latest.no_mcp == null ? '' : String(latest.no_mcp);
+  if (clean('description')) ui.description.value = latest.description;
+  if (clean('developer_instructions')) ui.guide.value = latest.developer_instructions;
+  if (clean('color')) agentColor = latest.color;
+  if (clean('effort')) agentEffort = latest.effort;
+  if (clean('model_mode')) pinned = latest.model_mode === 'pinned';
+  for (const [key, field] of Object.entries(budgetFields)) {
+    if (clean(`budget.${key}`)) field.value = String(latest.budget?.[key] ?? '');
+  }
+  for (const swatch of ui.colors.children) swatch.setAttribute('aria-pressed', String((swatch as HTMLElement).dataset.color === agentColor));
+  ui.reset.hidden = !latest.builtin || !latest.customized_fields?.length;
+  renderAgentModels(!clean('model_mode')); renderBoundary(); countDraft();
+  byId('agentConflict').hidden = true;
+}
+
+for (const [color, name] of Object.entries(roleColors)) {
+  const swatch = document.createElement('button'); swatch.dataset.color = color;
+  swatch.setAttribute('aria-label', name); swatch.title = name;
+  swatch.addEventListener('click', () => {
+    trackDraft('color', color !== editingAgent?.color);
+    agentColor = color;
+    for (const other of ui.colors.children) other.setAttribute('aria-pressed', String(other === swatch));
+  });
+  ui.colors.appendChild(swatch);
+}
+function renderBoundary() {
+  const hints: Record<string,string> = {'read-only':'仅查看、搜索文件，不提供终端或写入工具。',
+    audit:'可用 Bash 查看差异、运行无写入测试；检测到改动即阻断。',
+    'workspace-write':'允许使用终端及编辑、写入工具修改工作区。'};
+  byId('agentBoundary').textContent = hints[ui.sandbox.value];
+  byId('agentReviewHint').hidden = ui.id.value !== 'reviewer' && ui.sandbox.value !== 'audit';
+}
+function countDraft() {
+  const length = [...ui.guide.value].length;
+  byId('descCount').textContent = `${[...ui.description.value].length} / 600`;
+  byId('guideCount').textContent = `${length} / 16000 · ~${Math.ceil((length + (ui.guide.value.match(/[^\x00-\x7f]/g)?.length || 0) * 2) / 4)} tok`;
+}
+function expandGuide(on: boolean) {
+  ui.guide.classList.toggle('expanded', on); ui.expand.textContent = on ? '收起' : '放大';
+  ui.expand.setAttribute('aria-expanded', String(on));
+}
+function fillOptions(select: HTMLSelectElement, choices: [string,string][], preferred?: string | null) {
+  select.replaceChildren();
+  if (preferred && !choices.some(([v]) => v === preferred)) choices.unshift([preferred, `已失效 · ${preferred}`]);
+  for (const [value, text] of choices) {
+    const option = document.createElement('option'); option.value = value; option.textContent = text; select.appendChild(option);
+  }
+  select.value = preferred || choices[0]?.[0] || '';
+}
+function renderAgentModels(refresh = false) {
+  if (!configSnapshot || !editingAgent) return;
+  const provider = refresh ? ui.provider.value : editingAgent.provider || configSnapshot.effective.provider;
+  const model = refresh ? ui.model.value : editingAgent.model || configSnapshot.effective.model;
+  fillOptions(ui.provider, configSnapshot.providers.map(p => [p.id, `${p.label} · ${p.model_count} 个模型`]), provider);
+  renderAgentChoices(model);
+}
+function renderAgentChoices(preferred?: string | null) {
+  const models = configSnapshot?.models.filter(m => m.provider === ui.provider.value) || [];
+  fillOptions(ui.model, models.map(m => [m.model, m.name && m.name !== m.model ? `${m.name} (${m.model})` : m.model]), preferred);
+  renderAgentEfforts();
+}
+function selectedAgentModel() {
+  return configSnapshot?.models.find(m => m.provider === ui.provider.value && m.model === ui.model.value);
+}
+function renderAgentEfforts() {
+  const model = selectedAgentModel();
+  const locked = pinned && model?.thinking === false;
+  ui.inherit.setAttribute('aria-pressed', String(!pinned)); ui.pinned.setAttribute('aria-pressed', String(pinned));
+  byId('agentSelectors').hidden = !pinned;
+  const saved = configSnapshot?.agents?.find(a => a.id === editingAgent?.id);
+  const stale = pinned ? !model || (saved?.resolved?.stale_config && saved.provider === ui.provider.value && saved.model === ui.model.value) : configSnapshot?.effective.valid === false;
+  ui.warning.textContent = pinned ? '绑定模型已失效。请重新选择账号与模型，或改为继承默认模型。' : '继承的默认模型不可用，请检查默认模型设置。';
+  renderCapabilities(byId('agentCaps'), model);
+  ui.efforts.replaceChildren();
+  for (const [value,label] of [['inherit','继承'], ...CONFIG_EFFORTS]) {
+    const item = document.createElement('button'); item.className = 'config-effort'; item.dataset.effort = value;
+    item.disabled = locked && value !== 'off';
+    item.setAttribute('aria-pressed', String(value === (locked ? 'off' : agentEffort)));
+    const code = document.createElement('small'); code.textContent = value; item.append(label, code);
+    item.addEventListener('click', () => {
+      if (item.disabled) return;
+      trackDraft('effort', value !== editingAgent?.effort);
+      agentEffort = value;
+      for (const other of ui.efforts.children) other.setAttribute('aria-pressed', String(other === item));
+    });
+    ui.efforts.appendChild(item);
+  }
+  const effectiveModel = configSnapshot?.models.find(m => m.provider === configSnapshot?.effective.provider && m.model === configSnapshot?.effective.model);
+  const adjusted = !pinned && effectiveModel?.thinking === false && agentEffort !== 'off'
+    ? `配置 ${agentEffort} → 当前模型无推理，实际 off` : '';
+  byId('agentEffortHint').textContent = locked ? '专属模型不支持推理，深度已锁定为关闭（off）。' : adjusted || '继承时使用当前生效配置的推理深度。';
+  ui.save.disabled = pinned && !model;
+  ui.warning.hidden = !stale;
+}
+function readAgentDraft(): Agent {
+  const budget: Record<string,number> = {};
+  for (const [key, field] of Object.entries(budgetFields)) {
+    const invalid = (message: string): never => {
+      byId<HTMLDetailsElement>('agentAdvanced').open = true;
+      field.focus();
+      throw new Error(message);
+    };
+    if (field.validity?.badInput) invalid('请填写有效的预算数值。');
+    if (!field.value.trim()) continue;
+    const n = Number(field.value);
+    if (!Number.isFinite(n) || n < 0 || (key === 'timeout' && !n) || (key === 'max_turns' && !Number.isInteger(n)))
+      invalid('总超时须大于 0，轮次须为非负整数，其他预算不得为负。');
+    budget[key] = n;
+  }
+  return {id:ui.id.value.trim(), name:ui.name.value.trim(), color:agentColor, enabled:ui.enabled.checked,
+    auto_select:ui.auto.checked, sandbox:ui.sandbox.value, model_mode:pinned ? 'pinned' : 'inherit',
+    provider:pinned ? ui.provider.value : null, model:pinned ? ui.model.value : null,
+    effort:pinned && selectedAgentModel()?.thinking === false ? 'off' : agentEffort,
+    no_mcp:ui.mcp.value === '' ? null : ui.mcp.value === 'true', budget,
+    description:ui.description.value.trim(), developer_instructions:ui.guide.value};
+}
+function saveAgent(copy = false) {
+  try {
+    const {id, ...payload} = readAgentDraft();
+    if (copy) {
+      editAgent({...payload, id:'', name:`${[...payload.name].slice(0,37).join('')} 副本`});
+      ui.id.value = `${id.slice(0,27)}-copy`; dirtyFields.add('id'); ui.id.focus(); return;
+    }
+    if (!/^[a-z0-9][a-z0-9_-]{0,31}$/.test(id) || ['all','auto','default','none','inherit'].includes(id)) throw new Error('标识不符合规则或使用了保留字。');
+    if (!payload.name || [...payload.name].length > 40) throw new Error('名称须为 1–40 字。');
+    if ([...payload.description].length < 10 || [...payload.description].length > 600) throw new Error('说明须为 10–600 字。');
+    if ([...payload.developer_instructions].length > 16000) throw new Error('开发指南不能超过 16000 字。');
+    if (pinned && !selectedAgentModel()) throw new Error('请选择可用的专属模型。');
+    if (!editingAgent?.id) {void manageAgent('create', {id, payload}); return;}
+    const patch = Object.fromEntries(Object.entries(payload).filter(([key]) => dirtyFields.has(key)));
+    if (dirtyFields.has('model_mode')) {
+      Object.assign(patch, {provider: payload.provider, model: payload.model});
+      if (pinned && selectedAgentModel()?.thinking === false) patch.effort = 'off';
+    }
+    if ([...dirtyFields].some(key => key.startsWith('budget.'))) patch.budget = payload.budget;
+    if (!Object.keys(patch).length) {ui.status.textContent = '没有需要保存的修改。'; return;}
+    void manageAgent('update', {id, payload: patch, expected_updated_at: editingAgent.updated_at ?? null});
+  } catch (error) {ui.status.textContent = (error as Error).message;}
+}
+async function manageAgent(action: string, fields: {id?:string; enabled?:boolean; payload?:object; expected_updated_at?:string | null} = {}) {
+  if (configBusy || !configSnapshot) return;
+  const request = ++configRequest;
+  const repo = configRepo;
+  setConfigBusy(true); confirmDelete(); ui.status.textContent = '';
+  try {
+    const result = await app.callServerTool({name:'manage_pi_agent', arguments:{action, ...fields, ...(repo ? {repo} : {})}});
+    if (request !== configRequest || !el.settingsModal.open) return;
+    const snapshot = result?.structuredContent as ConfigSnapshot;
+    if (snapshot?.conflict === true) {
+      byId('agentConflict').hidden = false;
+      setConfigBusy(false);
+      button('agentLoadLatest').focus();
+      return;
+    }
+    if (result?.isError || !Array.isArray(snapshot?.agents) || snapshot.ok === false) throw new Error(snapshot?.error || '操作失败，请重试。');
+    configSnapshot = snapshot; validatedConfig = {repo, effective:snapshot.effective};
+    if (repo === currentRepo) {
+      renderConfigPill(snapshot.effective);
+      if (currentPayload) currentPayload.exec_config = snapshot.effective;
+    }
+    if (action === 'toggle' || action === 'restore_builtins') {
+      if (action === 'toggle' && editingAgent?.id === fields.id)
+        syncAgentDraft(snapshot.agents.find(a => a.id === fields.id), true);
+      renderAgentList();
+      if (!editingAgent?.id && !ui.grid.classList.contains('editing')) editAgent(snapshot.agents[0], false);
+    } else {
+      const selected = snapshot.agents.find(a => a.id === fields.id);
+      editAgent(selected || snapshot.agents[0], !!selected && action !== 'delete');
+    }
+    showToast(action === 'delete' ? '已删除智能体' : '已更新智能体');
+  } catch (error) {
+    if (request === configRequest) ui.status.textContent = (error as Error).message || '操作失败，请重试。';
+  } finally {if (request === configRequest) setConfigBusy(false);}
+}
+function cancelAgent() {
+  const rows = configSnapshot?.agents || [];
+  editAgent(rows.find(a => a.id === editingAgent?.id) || rows[0], false);
+  if (!isWide()) ui.create.focus();
+}
+ui.restore.addEventListener('click', () => void manageAgent('restore_builtins'));
+ui.create.addEventListener('click', () => protectDraft(() => editAgent()));
+ui.back.addEventListener('click', () => protectDraft(cancelAgent)); ui.cancel.addEventListener('click', () => protectDraft(cancelAgent));
+ui.expand.addEventListener('click', () => expandGuide(!ui.guide.classList.contains('expanded')));
+function trackModelBinding() {
+  trackDraft('model_mode', pinned !== (editingAgent?.model_mode === 'pinned') ||
+    (pinned && (ui.provider.value !== editingAgent?.provider || ui.model.value !== editingAgent?.model)));
+}
+ui.inherit.addEventListener('click', () => {pinned = false; trackModelBinding(); renderAgentEfforts();});
+ui.pinned.addEventListener('click', () => {pinned = true; trackModelBinding(); renderAgentEfforts();});
+ui.provider.addEventListener('change', () => {renderAgentChoices(); trackModelBinding();});
+ui.model.addEventListener('change', () => {trackModelBinding(); renderAgentEfforts();});
+for (const [key, field] of Object.entries({id:ui.id, name:ui.name, description:ui.description, developer_instructions:ui.guide,
+                                           ...Object.fromEntries(Object.entries(budgetFields).map(([k,v]) => [`budget.${k}`,v]))})) {
+  field.addEventListener('input', () => {
+    const baseline = key.startsWith('budget.') ? editingAgent?.budget?.[key.slice(7)] : editingAgent?.[key as keyof Agent];
+    trackDraft(key, Boolean((field as HTMLInputElement).validity?.badInput) || field.value !== String(baseline ?? ''));
+    if (key === 'description' || key === 'developer_instructions') countDraft();
+  });
+}
+for (const [key, field] of Object.entries({enabled:ui.enabled, auto_select:ui.auto, sandbox:ui.sandbox, no_mcp:ui.mcp})) {
+  field.addEventListener('change', () => {
+    const value = key === 'enabled' || key === 'auto_select' ? (field as HTMLInputElement).checked
+      : key === 'no_mcp' ? (field.value === '' ? null : field.value === 'true') : field.value;
+    trackDraft(key, value !== (editingAgent?.[key as keyof Agent] ?? null));
+    if (key === 'sandbox') renderBoundary();
+  });
+}
+ui.remove.addEventListener('click', () => {
+  if (!editingAgent?.id) return;
+  if (!confirming) confirmDelete(true); else void manageAgent('delete', {id:editingAgent.id});
+});
+ui.reset.addEventListener('click', () => {if (editingAgent?.id) void manageAgent('reset', {id:editingAgent.id});});
+ui.copy.addEventListener('click', () => saveAgent(true)); ui.save.addEventListener('click', () => saveAgent());
 
 el.settingsBtn.addEventListener('click', openConfigModal);
 el.configPillBtn.addEventListener('click', openConfigModal);
@@ -2292,14 +2846,29 @@ document.addEventListener('keydown', (e) => {
   }
 });
 
-el.autoFollowBtn.addEventListener('click', () => {
-  autoFollow = !autoFollow;
-  if (autoFollow) currentConversationId = null;
-  el.autoFollowBtn.classList.toggle('on', autoFollow);
-  el.autoFollowBtn.setAttribute('aria-pressed', autoFollow ? 'true' : 'false');
-  showToast(autoFollow ? '已开启跨仓库自动跟随' : '已锁定当前任务');
+function changeAutoFollow(next: boolean) {
+  setAutoFollowUi(next);
+  if (next) {
+    currentConversationId = null;
+    showToast('已开启跨会话自动跟随');
+  } else if (boundConversationId) {
+    currentConversationId = boundConversationId;
+    currentRepo = boundRepo;
+    currentSlug = null;
+    lastRenderSignature = '';
+    showToast('已恢复仅显示当前会话');
+  } else if (!isGlobalSurface) {
+    currentRepo = null;
+    currentSlug = null;
+    currentConversationId = null;
+    lastRenderSignature = '';
+    showToast('已关闭跨会话跟随');
+  } else {
+    showToast('已锁定当前任务');
+  }
   void pollOnce(true);
-});
+}
+el.autoFollowBtn.addEventListener('click', () => changeAutoFollow(!autoFollow));
 
 el.refreshBtn.addEventListener('click', () => {
   el.refreshBtn.classList.remove('spinning');
@@ -2308,24 +2877,25 @@ el.refreshBtn.addEventListener('click', () => {
   void pollOnce(true, true);
 });
 
-el.taskSelect.addEventListener('change', () => {
-  const chosen = el.taskSelect.value;
+function selectTask(chosen: string) {
   if (!chosen) return;
-  autoFollow = false;
-  el.autoFollowBtn.classList.remove('on');
-  el.autoFollowBtn.setAttribute('aria-pressed', 'false');
+  const conversation = autoFollow ? null : boundConversationId || currentConversationId;
+  setAutoFollowUi(false);
+  currentConversationId = conversation;
   const separator = chosen.lastIndexOf('::');
   if (separator >= 0) {
     currentRepo = chosen.slice(0, separator);
     currentSlug = chosen.slice(separator + 2);
-  } else currentSlug = chosen;
-  currentConversationId = null;
+  } else {
+    currentSlug = chosen;
+  }
   receivedToolTarget = true;
   cancelInitPoll();
   unreadTasks.delete(taskKey());
   lastRenderSignature = '';
   void pollOnce(true);
-});
+}
+el.taskSelect.addEventListener('change', () => selectTask(el.taskSelect.value));
 
 document.addEventListener('selectionchange', () => {
   if (document.getSelection?.()?.isCollapsed && currentPayload) renderChat(currentPayload);
@@ -2670,9 +3240,11 @@ app.ontoolinput = (params: any) => {
   currentRepo = typeof args.repo === 'string' && args.repo ? args.repo.replace(/\/+$/, '') || '/' : null;
   currentSlug = typeof args.slug === 'string' && args.slug ? args.slug : null;
   currentConversationId = typeof args.conversation_id === 'string' && args.conversation_id ? args.conversation_id : null;
-  autoFollow = false;
-  el.autoFollowBtn.classList.remove('on');
-  el.autoFollowBtn.setAttribute('aria-pressed', 'false');
+  if (currentConversationId) {
+    boundConversationId = currentConversationId;
+    if (currentRepo) boundRepo = currentRepo;
+  }
+  setAutoFollowUi(false);
   void pollOnce(true);
 };
 
@@ -2680,7 +3252,18 @@ app.ontoolresult = (result: any) => {
   cancelInitPoll();
   const payload = result?.structuredContent as MonitorPayload | undefined;
   if (payload) {
-    currentConversationId = payload.pinned_conversation ? payload.conversation_id || null : null;
+    if (payload.pinned_conversation && payload.conversation_id) {
+      currentConversationId = payload.conversation_id;
+      boundConversationId = payload.conversation_id;
+      if (payload.repo) boundRepo = payload.repo;
+    } else {
+      currentConversationId = null;
+    }
+    if (payload.unbound && isGlobalSurface && !receivedToolTarget) {
+      setAutoFollowUi(true);
+      void pollOnce(true);
+      return;
+    }
     ++pollSeq;
     lastSuccessAt = Date.now();
     applyPayload(payload, true);
@@ -2701,13 +3284,20 @@ async function init(): Promise<void> {
 
   const caps = app.getHostCapabilities() as Record<string, any> | undefined;
   canMessage = Boolean(caps?.message);
+  isGlobalSurface = !Boolean(caps?.message || caps?.updateModelContext);
   el.sendBtn.style.display = canMessage ? 'inline-flex' : 'none';
+
+  if (!receivedToolTarget && (!currentPayload || currentPayload.unbound)) {
+    setAutoFollowUi(isGlobalSurface);
+  }
 
   if (!currentPayload && !receivedToolTarget) {
     initTimer = window.setTimeout(() => {
       initTimer = null;
       if (!currentPayload && !receivedToolTarget) void pollOnce(true);
     }, 120);
+  } else if (currentPayload?.unbound && isGlobalSurface && !receivedToolTarget) {
+    void pollOnce(true);
   } else if (currentPayload) {
     scheduleNextPoll();
   }

@@ -38,15 +38,22 @@ WRITE_TOOLS = {"write", "edit", "multi_edit", "apply_patch"}
 
 # In-memory cache: (path_str, mtime_ns, size) -> parsed round steps & texts
 _JSONL_CACHE: dict[tuple[str, int, int], dict[str, Any]] = {}
-_PI_EXEC_CACHE: tuple[tuple[str, int, int], Any] | None = None
+_PI_EXEC_CACHE: tuple[tuple, Any] | None = None
+
+
+def _script_signature(path: Path) -> tuple:
+    try:
+        stat = path.stat()
+    except FileNotFoundError:
+        return (str(path), None)
+    return str(path), stat.st_ino, stat.st_mtime_ns, stat.st_ctime_ns, stat.st_size
 
 
 def _get_pi_exec():
     """Load the shipped CLI core lazily, reloading it when an update replaces it."""
     global _PI_EXEC_CACHE
     path = PLUGIN_ROOT / "skills" / "pi-exec" / "scripts" / "pi_exec.py"
-    stat = path.stat()
-    signature = (str(path), stat.st_mtime_ns, stat.st_size)
+    signature = _script_signature(path)
     if _PI_EXEC_CACHE is None or _PI_EXEC_CACHE[0] != signature:
         name = "_agy_pi_exec_config"
         spec = importlib.util.spec_from_file_location(name, path)
@@ -752,23 +759,79 @@ def _collect_active_runs() -> list[dict[str, Any]]:
     return [row for row in _registered_runs() if row["running"] or _updated_epoch(row) >= cutoff]
 
 
-def _collect_tasks(repo: Path) -> dict[str, Any]:
+def _repo_conversation_tasks(repo: Path, conversation_id: str) -> list[dict[str, Any]]:
+    """Find tasks inside `repo` that belong strictly to `conversation_id`."""
     states: dict[str, dict[str, Any]] = {}
     for path in sorted((repo / ".ai" / "sessions").glob("*.json")):
         state = _read_json(path)
-        if state and (slug := _task_slug(state.get("slug") or path.stem)):
-            states[slug] = state
+        if state and state.get("conversation_id") == conversation_id and (slug := _task_slug(state.get("slug") or path.stem)):
+            states[slug] = dict(state)
+    active = _read_json(repo / ".ai" / "pi_exec_session.json")
+    if active and active.get("conversation_id") == conversation_id and (slug := _task_slug(active.get("slug"))):
+        states.setdefault(slug, dict(active))
+    for slug, state in _live_states(repo).items():
+        if state.get("conversation_id") == conversation_id:
+            states[slug] = {**states.get(slug, {}), **state}
+    rows: list[dict[str, Any]] = []
+    for slug, st in states.items():
+        running = st.get("status") == "running" and _pid_alive(st.get("pid")) is True
+        rows.append({
+            "repo": str(repo),
+            "slug": slug,
+            "round": st.get("round") or len(st.get("rounds") or []) or 1,
+            "status": "interrupted" if st.get("status") == "running" and not running else st.get("status"),
+            "running": running,
+            "conversation_id": conversation_id,
+            "updated_at": st.get("updated_at") or st.get("started_at"),
+        })
+    return sorted(rows, key=lambda row: (row["running"], _updated_epoch(row)), reverse=True)
+
+
+def _collect_tasks(repo: Path, *, conversation_id: str | None = None,
+                   pipeline_state: dict[str, Any] | None = None) -> dict[str, Any]:
+    states: dict[str, dict[str, Any]] = {}
+    for path in sorted((repo / ".ai" / "sessions").glob("*.json")):
+        state = _read_json(path)
+        if not state or not (slug := _task_slug(state.get("slug") or path.stem)):
+            continue
+        if conversation_id and state.get("conversation_id") != conversation_id:
+            continue
+        states[slug] = state
     active = _read_json(repo / ".ai" / "pi_exec_session.json")
     if active and (slug := _task_slug(active.get("slug"))):
-        states.setdefault(slug, active)
+        if not conversation_id or active.get("conversation_id") == conversation_id:
+            states.setdefault(slug, active)
     for slug, state in _live_states(repo).items():
+        if conversation_id and state.get("conversation_id") != conversation_id:
+            continue
         states[slug] = {**states.get(slug, {}), **state}
 
     tasks: list[dict[str, Any]] = []
+    stages = []
+    pipeline_id = ((pipeline_state or {}).get('pipeline') or {}).get('id')
+    bound = conversation_id or (pipeline_state or {}).get('conversation_id')
     grand_tokens = 0
     grand_cost = 0.0
     for slug, st in sorted(states.items(), key=lambda item: _updated_epoch(item[1]), reverse=True):
-        _, rounds = _build_chat_rounds(repo, slug)
+        summary, rounds = _build_chat_rounds(repo, slug, conversation_id=conversation_id)
+        # Reuse the reconciled latest round; also support summary-only session files.
+        if pipeline_id and not summary and st.get('status'):
+            running = st['status'] == 'running' and _pid_alive(st.get('pid')) is not False
+            summary = dict(_round_identity(st, None), round=st.get('round') or 1, running=running,
+                           status='interrupted' if st['status'] == 'running' and not running else st['status'])
+        if (pipeline_id and summary and (summary.get('pipeline') or {}).get('id') == pipeline_id
+                and summary.get('conversation_id') == bound):
+            agent = summary.get('agent') or {}
+            stage = summary['pipeline']['stage']
+            created = st.get('created_at') or (rounds and rounds[0].get('started_at')) or st.get('updated_at')
+            sort_key = ({'plan': 0, 'work': 1, 'review': 2}.get(stage, 3), _updated_epoch({'updated_at': created}), slug)
+            stages.append((sort_key, {
+                'slug': slug, 'stage': stage, 'agent_id': agent.get('id'), 'agent_name': agent.get('name'),
+                'agent_color': agent.get('color'), 'status': summary['status'], 'running': summary['running'],
+                'round': summary['round'], 'updated_at': st.get('updated_at') or (rounds[-1] if rounds else st).get('finished_at'),
+            }))
+        if conversation_id and not rounds:
+            continue
         usage = _sum_usage([r["usage"] for r in rounds])
         last_r = rounds[-1] if rounds else {}
         tot_dur = round(sum(float(r.get("duration_sec") or 0.0) for r in rounds), 2)
@@ -795,7 +858,8 @@ def _collect_tasks(repo: Path) -> dict[str, Any]:
         )
     return {
         "repo": str(repo),
-        "tasks_count": len(tasks),
+        'tasks_count': len(tasks),
+        **({'pipeline_stages': [row for _, row in sorted(stages)]} if pipeline_id else {}),
         "grand_tokens": grand_tokens,
         "grand_cost": grand_cost,
         "tasks": tasks,
@@ -815,25 +879,85 @@ def _safe_ai_file(repo: Path, path_str: Any) -> Path | None:
     return p if p.is_file() else None
 
 
-def _build_chat_rounds(repo: Path, slug: str | None, *, full_steps: bool = False) -> tuple[dict[str, Any] | None, list[dict[str, Any]]]:
+def _normalize_diff_stat(raw: Any) -> dict[str, Any]:
+    def count(value):
+        return value if type(value) is int and value >= 0 else None
+
+    if raw is None:
+        raw = {'total_files': 0, 'total_added': 0, 'total_deleted': 0}
+    raw = raw if isinstance(raw, dict) else {}
+    files = raw.get('files')
+    return {
+        'files': [dict(path=row['path'], added=count(row.get('added')), deleted=count(row.get('deleted')),
+                       binary=row.get('binary') is True)
+                  for row in files if isinstance(row, dict) and isinstance(row.get('path'), str)]
+                 if isinstance(files, list) else [],
+        **{key: count(raw.get(key)) for key in ('total_files', 'total_added', 'total_deleted')},
+        'truncated': raw.get('truncated') is True,
+    }
+
+
+def _round_identity(record: dict, session: dict | None) -> dict:
+    """Expose only board metadata, never the prompt, snapshot path or arbitrary session keys."""
+    session = session or {}
+    agent = record.get('agent', session.get('agent'))
+    pipeline = record.get('pipeline', session.get('pipeline'))
+    violation = (record.get('status') == 'mutation_violation' or record.get('mutation_violation') is True
+                 or (not record.get('status') and session.get('mutation_violation') is True))
+    if isinstance(agent, dict) and isinstance(agent.get('id'), str):
+        violation = violation or (agent.get('mutation_violation') is True and ('agent' in record or not record.get('status')))
+        agent = {key: agent.get(key) for key in ('id', 'name', 'color', 'builtin', 'sandbox',
+                                                 'routing_mode', 'routing_reason', 'forbid_mutations')}
+        agent['sandbox'] = agent['sandbox'] or record.get('sandbox') or session.get('sandbox')
+        if agent['forbid_mutations'] is None:
+            agent['forbid_mutations'] = agent['sandbox'] in ('audit', 'read-only')
+        agent['mutation_violation'] = violation
+    else:
+        agent = None
+    if isinstance(pipeline, dict):
+        pipeline = {k: pipeline.get(k) if isinstance(pipeline.get(k), str) else None for k in ('id', 'stage')}
+    else:
+        pipeline = None
+    return {'agent': agent, 'pipeline': pipeline, 'mutation_violation': violation,
+            'mutation_check_skipped': record.get('mutation_check_skipped',
+                                                 session.get('mutation_check_skipped') if not record.get('status') else False) is True,
+            'conversation_id': record.get('conversation_id', session.get('conversation_id'))}
+
+
+def _build_chat_rounds(
+    repo: Path,
+    slug: str | None,
+    *,
+    full_steps: bool = False,
+    conversation_id: str | None = None,
+) -> tuple[dict[str, Any] | None, list[dict[str, Any]]]:
     """Build the full multi-round Pi Web conversation thread + latest state."""
     if slug and not _task_slug(slug):
         return None, []
     live_state = _select_live_state(repo, slug)
+    if conversation_id and live_state and live_state.get("conversation_id") != conversation_id:
+        live_state = None
     live_matches = bool(live_state)
 
     eff_slug = slug or (str(live_state.get("slug") or "") if live_state else None)
     session_state: dict[str, Any] | None = None
     if eff_slug:
         session_state = _read_json(repo / ".ai" / "sessions" / f"{eff_slug}.json")
+        if conversation_id and session_state and session_state.get("conversation_id") != conversation_id:
+            session_state = None
         if session_state is None:
             active_cand = _read_json(repo / ".ai" / "pi_exec_session.json")
-            # Only use active session fallback when its slug actually matches eff_slug!
-            if active_cand and str(active_cand.get("slug") or "") == eff_slug:
+            # Only use active session fallback when its slug (and conversation if scoped) matches!
+            if (
+                active_cand
+                and str(active_cand.get("slug") or "") == eff_slug
+                and (not conversation_id or active_cand.get("conversation_id") == conversation_id)
+            ):
                 session_state = active_cand
     else:
-        session_state = _read_json(repo / ".ai" / "pi_exec_session.json")
-        if session_state:
+        active_cand = _read_json(repo / ".ai" / "pi_exec_session.json")
+        if active_cand and (not conversation_id or active_cand.get("conversation_id") == conversation_id):
+            session_state = active_cand
             eff_slug = str(session_state.get("slug") or "")
 
     # One record per round. A terminal session record is committed history and
@@ -842,6 +966,8 @@ def _build_chat_rounds(repo: Path, slug: str | None, *, full_steps: bool = False
     if session_state and isinstance(session_state.get("rounds"), list):
         for index, record in enumerate(session_state["rounds"], 1):
             if isinstance(record, dict):
+                if conversation_id and record.get('conversation_id', session_state.get('conversation_id')) != conversation_id:
+                    continue
                 rnum = int(record.get("round") or index)
                 session_rounds[rnum] = {**session_rounds.get(rnum, {}), **record, "round": rnum}
     live_round_num = int(live_state.get("round") or 1) if live_matches and live_state else None
@@ -918,6 +1044,7 @@ def _build_chat_rounds(repo: Path, slug: str | None, *, full_steps: bool = False
             }
             chat_rounds.append(
                 {
+                    **_round_identity(r, session_state),
                     "round": rnum,
                     "command": r.get("command") or ("start" if rnum == 1 else "resume"),
                     "status": r.get("status") or "ok",
@@ -946,14 +1073,14 @@ def _build_chat_rounds(repo: Path, slug: str | None, *, full_steps: bool = False
                     "streaming_markdown": streaming_md,
                     "error_message": (
                         parsed["error_message"]
-                        if parsed is not None and r.get("stop_reason") == "stop" and r.get("process_exit_code") == 0
+                        if parsed is not None and r.get('status') != 'mutation_violation' and r.get("stop_reason") == "stop" and r.get("process_exit_code") == 0
                         else (r.get("error_message") or (parsed["error_message"] if parsed else None))
                     ),
                     "usage": round_usage,
                     "head_changed": bool(r.get("head_changed")),
                     "commits_created": r.get("commits_created") or [],
                     "files_changed": r.get("files_changed") or [],
-                    "diff_stat": r.get("diff_stat") or {"files": [], "total_files": 0, "total_added": 0, "total_deleted": 0},
+                    "diff_stat": _normalize_diff_stat(r.get("diff_stat")),
                     "tool_touched_paths": r.get("tool_touched_paths") or [],
                     "tool_calls": tool_calls_dict,
                 }
@@ -1005,6 +1132,7 @@ def _build_chat_rounds(repo: Path, slug: str | None, *, full_steps: bool = False
             )
             chat_rounds.append(
                 {
+                    **_round_identity(live_state, session_state),
                     "round": lr_num,
                     "command": live_state.get("command") or ("start" if lr_num == 1 else "resume"),
                     "status": live_state.get("status") or "running",
@@ -1041,7 +1169,7 @@ def _build_chat_rounds(repo: Path, slug: str | None, *, full_steps: bool = False
                     "head_changed": bool(live_state.get("head_changed")),
                     "commits_created": live_state.get("commits_created") or [],
                     "files_changed": live_state.get("files_changed") or [],
-                    "diff_stat": live_state.get("diff_stat") or {"files": [], "total_files": 0, "total_added": 0, "total_deleted": 0},
+                    "diff_stat": _normalize_diff_stat(live_state.get("diff_stat")),
                     "tool_touched_paths": live_state.get("tool_touched_paths") or [],
                     "tool_calls": tool_calls_dict,
                 }
@@ -1069,7 +1197,10 @@ def _build_chat_rounds(repo: Path, slug: str | None, *, full_steps: bool = False
             "slug": eff_slug or "default",
             "session_id": (live_state.get("session_id") if live_matches and live_state else None)
             or (session_state.get("session_id") if session_state else None),
-            "conversation_id": (live_state or {}).get("conversation_id") or (session_state or {}).get("conversation_id"),
+            'conversation_id': latest['conversation_id'],
+            'agent': latest['agent'], 'pipeline': latest['pipeline'],
+            'mutation_violation': latest['mutation_violation'],
+            'mutation_check_skipped': latest['mutation_check_skipped'],
             "round": latest["round"],
             "status": latest["status"],
             "running": latest["running"],
@@ -1121,6 +1252,7 @@ def _build_monitor_payload(
     slug = slug_arg
     repo: Path | None = None
     unresolved_conversation = False
+    unbound = False
     if following:
         match = next((row for row in registered if row["running"]), None)
         if match:
@@ -1133,29 +1265,53 @@ def _build_monitor_payload(
             else:
                 repo, _ = _resolve_repo(repo_arg)
                 slug = slug_arg
-    elif repo_arg and slug_arg:
-        repo, _ = _resolve_repo(repo_arg)
     elif conversation_id:
+        # Strict conversation isolation: never fall back to tasks from other conversations.
+        active_runs = [row for row in active_runs if row.get("conversation_id") == conversation_id]
         requested_repo = str(Path(repo_arg).expanduser().resolve()) if repo_arg else None
-        match = next((row for row in registered if row.get("conversation_id") == conversation_id
-            and (not requested_repo or row["repo"] == requested_repo)
-            and (not slug_arg or row["slug"] == slug_arg)), None)
+        requested_repo_path = Path(requested_repo) if requested_repo and Path(requested_repo).is_dir() else None
+        match = next(
+            (
+                row for row in registered
+                if row.get("conversation_id") == conversation_id
+                and (not requested_repo or row["repo"] == requested_repo)
+                and (not slug_arg or row["slug"] == slug_arg)
+            ),
+            None,
+        )
+        if match is None and requested_repo_path is not None:
+            repo_matches = _repo_conversation_tasks(requested_repo_path, conversation_id)
+            match = next(
+                (row for row in repo_matches if not slug_arg or row["slug"] == slug_arg),
+                None,
+            )
         if match:
             repo, slug = Path(match["repo"]), match["slug"]
         else:
-            repo = Path(requested_repo) if requested_repo and Path(requested_repo).is_dir() else None
+            repo = requested_repo_path
             unresolved_conversation = True
+    elif repo_arg and slug_arg:
+        repo, _ = _resolve_repo(repo_arg)
     elif repo_arg:
         repo, _ = _resolve_repo(repo_arg)
     else:
-        repo, _ = _resolve_repo(None)
+        # Unbound open/poll without auto_follow must never leak another conversation's last_run.
+        unbound = True
+        active_runs = []
 
     switched_repo = bool(following and repo_arg and repo and
                          str(Path(repo_arg).expanduser().resolve()) != str(repo))
     exec_config = _get_pi_exec().get_effective_config_fast(str(repo) if repo else None)
-    if repo is None or unresolved_conversation:
+    if repo is None or unresolved_conversation or unbound:
+        tasks_summary = (
+            _collect_tasks(repo, conversation_id=conversation_id)
+            if (pinned_conversation and repo is not None)
+            else {"repo": str(repo) if repo else None, "tasks_count": 0, "grand_tokens": 0, "grand_cost": 0.0, "tasks": []}
+        )
         return {
             "exec_config": exec_config,
+            "unbound": unbound,
+            **({'unbound_running_count': sum(row['running'] is True for row in registered)} if unbound else {}),
             "has_data": False,
             "repo": str(repo) if repo else None,
             "slug": slug_arg,
@@ -1167,14 +1323,18 @@ def _build_monitor_payload(
             "switched_repo": False,
             "state": None,
             "rounds": [],
-            "tasks_summary": {"repo": None, "tasks_count": 0, "grand_tokens": 0, "grand_cost": 0.0, "tasks": []},
+            "pipeline_stages": [],
+            "tasks_summary": tasks_summary,
             "server_time": time.time(),
         }
 
-    state, rounds = _build_chat_rounds(repo, slug)
-    tasks_summary = _collect_tasks(repo)
+    scope_conv = conversation_id if pinned_conversation else None
+    state, rounds = _build_chat_rounds(repo, slug, conversation_id=scope_conv)
+    tasks_summary = _collect_tasks(repo, conversation_id=scope_conv, pipeline_state=state)
     return {
+        'pipeline_stages': tasks_summary.pop('pipeline_stages', []),
         "exec_config": exec_config,
+        "unbound": False,
         "has_data": bool(rounds) or tasks_summary["tasks_count"] > 0,
         "repo": str(repo),
         "slug": (state or {}).get("slug") or slug,
@@ -1198,11 +1358,12 @@ def _build_monitor_payload(
 def tool_open_pi_board(args: dict[str, Any]) -> dict[str, Any]:
     repo_arg = args.get("repo") if isinstance(args.get("repo"), str) and args.get("repo").strip() else None
     slug_arg = args.get("slug") if isinstance(args.get("slug"), str) and args.get("slug").strip() else None
+    conv_arg = args.get("conversation_id") if isinstance(args.get("conversation_id"), str) and args["conversation_id"].strip() else None
     structured = _build_monitor_payload(
         repo_arg=repo_arg,
         slug_arg=slug_arg,
-        auto_follow=not bool(repo_arg or slug_arg or args.get("conversation_id")),
-        conversation_id=args.get("conversation_id") if isinstance(args.get("conversation_id"), str) and args["conversation_id"].strip() else None,
+        auto_follow=False,
+        conversation_id=conv_arg,
         pinned_repo=bool(repo_arg),
         pinned_slug=bool(slug_arg),
     )
@@ -1249,9 +1410,12 @@ def tool_get_tool_detail(args: dict[str, Any]) -> dict[str, Any]:
     repo, _ = _resolve_repo(repo_arg)
     if repo is None:
         raise ValueError("Repository not found")
-    _, rounds = _build_chat_rounds(repo, slug, full_steps=True)
+    conversation_id = args.get('conversation_id')
+    if 'conversation_id' in args and (not isinstance(conversation_id, str) or not conversation_id.strip()):
+        raise ValueError('conversation_id must be a non-empty string')
+    _, rounds = _build_chat_rounds(repo, slug, full_steps=True, conversation_id=conversation_id)
     for record in rounds:
-        if record["round"] == round_num:
+        if record["round"] == round_num and (conversation_id is None or record['conversation_id'] == conversation_id):
             if call_id == "__earlier__":
                 steps = [_step_preview(step) for step in record["steps"][:-MAX_POLL_STEPS]]
                 return {"content": [], "structuredContent": {"steps": steps}}
@@ -1394,7 +1558,88 @@ def tool_save_pi_config(args: dict[str, Any]) -> dict[str, Any]:
         return _config_result({"ok": False, "error": str(exc)})
 
 
+_AGENT_ARGS = {
+    'create': {'id', 'payload'}, 'update': {'id', 'payload', 'expected_updated_at'}, 'delete': {'id'},
+    'toggle': {'id', 'enabled'}, 'duplicate': {'source_id', 'new_id', 'new_name'},
+    'reset': {'id', 'reset_all'}, 'restore_builtins': set(),
+}
+
+
+def tool_manage_pi_agent(args: dict[str, Any]) -> dict[str, Any]:
+    """App-only mutation. Validate again here: not all MCP clients enforce JSON Schema."""
+    try:
+        action = args.get('action') if isinstance(args, dict) else None
+        if not isinstance(action, str) or action not in _AGENT_ARGS:
+            raise ValueError('未知的智能体操作 action')
+        unknown = args.keys() - _AGENT_ARGS[action] - {'action', 'repo'}
+        if unknown:
+            raise ValueError(f'{action} 不接受参数：{sorted(unknown)}')
+        for field in ('id', 'source_id', 'new_id', 'new_name', 'repo'):
+            if field in args and (not isinstance(args[field], str) or not args[field].strip() or '\0' in args[field]):
+                raise ValueError(f'{field} 必须是非空字符串')
+        for field in ('enabled', 'reset_all'):
+            if field in args and type(args[field]) is not bool:
+                raise ValueError(f'{field} 必须是布尔值')
+        expected = args.get('expected_updated_at')
+        if expected is not None and (not isinstance(expected, str) or not expected.strip()):
+            raise ValueError('expected_updated_at 必须是非空字符串或 null')
+        key = args.get('id')
+        if action in ('update', 'delete', 'toggle') and not key:
+            raise ValueError('请指定智能体 id')
+        core = _get_pi_exec()
+        if action in ('create', 'update'):
+            payload = args.get('payload')
+            if not isinstance(payload, dict) or not payload:
+                raise ValueError('payload 必须是非空智能体字段对象')
+            if action == 'create':
+                if key and 'id' in payload and key != payload['id']:
+                    raise ValueError('id 与 payload.id 不一致')
+                payload = dict(payload, id=key or payload.get('id'))
+                if not payload['id'] or not payload.get('name'):
+                    raise ValueError('创建智能体需要 id 和 name')
+                result = core.create_agent(payload, catalog=core.fetch_available_models()[0])
+            else:
+                if 'id' in payload:
+                    raise ValueError('不可修改智能体 id，请使用复制功能')
+                result = core.update_agent(key, payload, catalog=core.fetch_available_models()[0],
+                                           replace_budget='budget' in payload,
+                                           **({'expected_updated_at': expected} if 'expected_updated_at' in args else {}))
+        elif action == 'delete':
+            result = core.delete_agent(key)
+        elif action == 'toggle':
+            if 'enabled' not in args:
+                raise ValueError('请指定 enabled')
+            result = core.toggle_agent(key, enabled=args['enabled'])
+        elif action == 'duplicate':
+            if not args.get('source_id') or not args.get('new_id'):
+                raise ValueError('复制需要 source_id 和 new_id')
+            result = core.duplicate_agent(args['source_id'], args['new_id'], args.get('new_name'),
+                                          catalog=core.fetch_available_models()[0])
+        elif action == 'reset':
+            if bool(key) == args.get('reset_all', False):
+                raise ValueError('重置须指定 id 或 reset_all=true，二选一')
+            result = core.reset_agent(key, reset_all=args.get('reset_all', False))
+        else:
+            result = core.reset_agent(restore_builtins=True)
+        if not result['ok']:
+            return _config_result(dict(result, error=f"智能体操作失败：{result['error']}"))
+        return _config_result(core.build_config_snapshot(repo=args.get('repo')))
+    except (ValueError, OSError) as exc:
+        return _config_result({'ok': False, 'error': f'智能体操作失败：{exc}'})
+
+
 TOOLS_SPEC: list[dict[str, Any]] = [
+    {
+        'name': 'manage_pi_agent', 'title': '管理 Pi 智能体',
+        'description': 'App-only agent registry mutation. Returns the updated configuration snapshot.',
+        'inputSchema': {'type': 'object', 'required': ['action'], 'additionalProperties': False, 'properties': {
+            'action': {'type': 'string', 'enum': list(_AGENT_ARGS)},
+            **{key: {'type': 'string', 'minLength': 1} for key in ('id', 'source_id', 'new_id', 'new_name', 'repo')},
+            'enabled': {'type': 'boolean'}, 'reset_all': {'type': 'boolean'}, 'payload': {'type': 'object'},
+            'expected_updated_at': {'type': ['string', 'null'], 'minLength': 1},
+        }},
+        '_meta': {'ui': {'visibility': ['app']}},
+    },
     {
         "name": "get_pi_config",
         "title": "Get Pi Configuration",
@@ -1467,6 +1712,7 @@ TOOLS_SPEC: list[dict[str, Any]] = [
         "description": "App-only full step, thinking, or image detail from the selected task round.",
         "inputSchema": {"type": "object", "required": ["repo", "slug", "round", "call_id"], "properties": {
             "repo": {"type": "string"}, "slug": {"type": "string"}, "round": {"type": "integer", "minimum": 1},
+            "conversation_id": {"type": "string", "minLength": 1},
             "call_id": {"type": "string", "description": "Step id, or __earlier__ for omitted step previews."}}},
         "_meta": {"ui": {"visibility": ["app"]}},
     },
@@ -1514,6 +1760,7 @@ TOOLS_SPEC: list[dict[str, Any]] = [
 ]
 
 TOOL_HANDLERS = {
+    "manage_pi_agent": tool_manage_pi_agent,
     "get_pi_config": tool_get_pi_config,
     "save_pi_config": tool_save_pi_config,
     "open_pi_board": tool_open_pi_board,

@@ -1533,7 +1533,7 @@
     .config-button.subtle { border-color: transparent; background: transparent; color: var(--text-muted); }
     .config-scope-tabs { display: flex; gap: 3px; margin: 20px 0 16px; padding: 3px; border: 1px solid var(--border-soft); border-radius: 8px; background: var(--bg-panel); }
     .config-scope-tabs button { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; border-color: transparent; background: transparent; }
-    .config-scope-tabs button[aria-selected="true"] { background: var(--bg-elevated); border-color: var(--border); color: var(--accent); }
+    .config-scope-tabs button[aria-selected="true"], .config-scope-tabs button[aria-pressed="true"] { background: var(--bg-elevated); border-color: var(--border); color: var(--accent); }
     .config-scope-tabs .has-override::after { content: ''; width: 5px; height: 5px; flex-shrink: 0; margin-left: 5px; border-radius: 50%; background: var(--accent); }
     .config-notice { margin-bottom: 12px; padding: 9px 10px; border: 1px solid var(--warning); border-radius: 6px; background: var(--warning-bg); color: var(--warning); font-size: 12px; line-height: 1.6; overflow-wrap: anywhere; }
     .config-notice.danger { color: var(--danger); border-color: var(--danger); background: var(--danger-bg); }
@@ -1622,6 +1622,9 @@
       padding: 56px 20px;
       color: var(--text-muted);
     }
+    .empty-follow, .draft-actions {display:flex; flex-wrap:wrap; align-items:center; gap:8px; margin-top:8px}
+    .empty-follow {justify-content:center; color:var(--text); font-size:12px}
+    #agentDraftPrompt button {min-height:30px}
     .empty-state h3 { font-size: 15px; font-weight: 600; color: var(--text); margin-bottom: 8px; }
     .empty-state code {
       font-family: var(--font-mono);
@@ -1729,6 +1732,84 @@
       .scroll-bottom-btn, .process-chevron, .markdown-code-fold svg, .toast, .bottom-glow-fill, .ft-ring-arc { transition: none; }
     }
 
+    /* Agent workspace: independent list and detail scroll regions. */
+    .settings-modal [hidden], #pipelineBar[hidden], #pillAgents:empty {display:none}
+    .settings-modal.agents-open {width:min(720px, calc(100% - 24px)); max-width:calc(100% - 24px)}
+    .settings-modal.agents-open .settings-content {padding:14px}
+    .settings-tabs {display:flex; gap:18px; margin:10px 0 12px; border-bottom:1px solid var(--border)}
+    .settings-tabs button {padding:8px 2px; color:var(--text-muted); border:0; border-bottom:2px solid transparent; background:none; font:600 13px var(--font-ui); cursor:pointer}
+    .settings-tabs [aria-selected=true] {color:var(--accent); border-color:currentColor}
+    #agentCount {font:11px var(--font-mono); padding:2px 5px; border-radius:5px; background:var(--bg-subtle)}
+    #agentCount.stale::after {content:' •'; color:var(--warning)}
+    #pillAgents {flex:none; font-size:10px}
+    .agent-grid {min-width:0; margin:0; padding:0; border:0; display:grid; grid-template-columns:minmax(0,1fr); gap:14px}
+    .agent-grid.editing #agentEditor {min-height:0}
+    .agent-grid .agent-card .agent-open:active {background:var(--accent-bg)}
+    .agent-grid > * {min-width:0; max-height:clamp(210px,68dvh,680px); overflow:auto; overscroll-behavior:contain; padding:3px; scrollbar-width:thin}
+    .agent-grid button, #pipelineBar button {cursor:pointer}
+    .agent-grid button:disabled {opacity:.55; cursor:not-allowed}
+    .agent-grid button:active:not(:disabled) {background-color:var(--accent-bg)}
+    #agentEditor input, #agentEditor textarea {caret-color:var(--accent)}
+    .settings-modal :focus-visible, #pipelineBar :focus-visible {outline:2px solid var(--accent); outline-offset:-2px}
+    .agent-tools, .agent-line {display:flex; align-items:center; flex-wrap:wrap; gap:6px; justify-content:space-between}
+    .agent-tools {margin-bottom:8px}
+    .agent-grid .config-button {padding:5px 8px; min-height:30px; font-size:11.5px}
+    .agent-card {position:relative; margin-bottom:6px; border:1px solid var(--border-soft); border-radius:8px; background:var(--bg-panel); overflow:hidden}
+    .agent-card:hover {background:var(--bg-hover)}
+    .agent-card.selected {border-color:var(--accent); background:var(--accent-bg)}
+    .agent-card.disabled {filter:saturate(.35); color:var(--text-muted)}
+    .agent-open {display:block; width:100%; padding:10px; border:none; color:inherit; background:none; text-align:left; font:12px/1.55 var(--font-ui)}
+    .agent-open > span, .agent-open > strong, .pipeline-stage span, .agent-badge {display:block; white-space:nowrap; text-overflow:ellipsis; overflow:hidden}
+    .agent-open > strong {padding-right:36px; font-size:13px}
+    .agent-open > span {color:var(--text-muted); font-size:11px; margin-top:3px}
+    .agent-open .agent-model {display:inline-block; max-width:100%; vertical-align:middle; background:var(--bg-subtle); border-radius:5px; padding:1px 5px; font:11px/1.6 var(--font-mono)}
+    .agent-open .stale {color:var(--warning); background:var(--warning-bg)}
+    .agent-open code {font:11px var(--font-mono); color:var(--text-muted)}
+    .agent-switch {position:absolute; top:4px; right:4px; width:38px; height:32px; border:0; background:none}
+    .agent-switch::before,.agent-switch::after {content:''; position:absolute; border-radius:12px}
+    .agent-switch::before {inset:8px 4px; background:var(--text-dim)}
+    .agent-switch::after {width:12px; height:12px; left:6px; top:10px; background:var(--bg-elevated)}
+    .agent-switch[aria-checked=true]::before {background:var(--accent)}
+    .agent-switch[aria-checked=true]::after {left:20px}
+    [data-color=indigo] {--role:#818cf8} [data-color=emerald] {--role:#28b38a} [data-color=amber] {--role:#e6a435}
+    [data-color=cyan] {--role:#19aec6} [data-color=rose] {--role:#ef668a} [data-color=violet] {--role:#ac83ed} [data-color=slate] {--role:#8799b1}
+    .role-dot::before {content:'';display:inline-block; width:8px;height:8px;border-radius:50%;margin-right:5px;background:var(--role,var(--text-muted))}
+    .agent-badge {max-width:100%; border:1px solid color-mix(in srgb,var(--role) 45%,var(--border)); background:color-mix(in srgb,var(--role) 10%,var(--bg-panel)); padding:2px 7px; font:600 11px var(--font-ui); border-radius:16px}
+    #agentEditor {font:12px/1.5 var(--font-ui); overflow-wrap:anywhere; scroll-padding-bottom:90px}
+    .agent-section {padding:12px 0; border-bottom:1px solid var(--border-soft)}
+    .agent-section:first-of-type {padding-top:0}
+    .agent-pair {display:grid; grid-template-columns:repeat(2,minmax(0,1fr)); gap:8px}
+    #agentEditor :is(input:not([type=checkbox]),select,textarea) {display:block; width:100%; min-width:0; margin:5px 0; padding:7px; font:12px/1.55 var(--font-ui); border:1px solid var(--border); border-radius:6px; color:var(--text); background:var(--bg-panel); text-overflow:ellipsis}
+    #agentEditor input[readonly] {opacity:.75}
+    #agentEditor textarea {resize:vertical}
+    #agentEditor #agentGuide {font:12px/1.65 var(--font-mono); height:145px}
+    #agentEditor #agentGuide.expanded {height:48dvh}
+    #agentEditor summary {cursor:pointer; font-weight:600; padding-block:6px}
+    #agentEditor input[type=checkbox] {accent-color:var(--accent); vertical-align:middle}
+    #agentColors {display:flex; gap:4px; margin:7px 0}
+    #agentColors button {width:26px; height:26px; border-radius:50%; border:1px solid transparent; background:var(--role); background-clip:content-box; padding:4px}
+    #agentColors button[aria-pressed=true] {border-color:var(--text)}
+    #agentEfforts {grid-template-columns:repeat(4,minmax(0,1fr)); margin-top:6px}
+    #agentEditor .config-scope-tabs {margin:0 0 8px}
+    .agent-actions {display:flex; gap:5px; flex-wrap:wrap; padding:10px 0 2px; position:sticky; bottom:-3px; background:var(--bg-elevated); border-top:1px solid var(--border)}
+    #agentDelete {color:var(--danger)} #agentDelete.confirm {border-color:var(--danger); background:var(--danger-bg)}
+    #agentCancel {margin-left:auto}
+    #agentStatus {overflow-wrap:anywhere; font:12px/1.5 var(--font-ui); color:var(--danger)}
+    #agentStatus:not(:empty) {margin-bottom:8px}
+    #pipelineBar {display:flex; flex:none; overflow-x:auto; scrollbar-width:thin; padding:5px 8px; gap:4px; border-bottom:1px solid var(--border-soft); background:var(--bg-panel)}
+    .pipeline-stage {display:flex; gap:4px; align-items:center; justify-content:center; min-width:70px; flex:1; border:1px solid transparent; border-radius:6px; background:none; color:var(--text-muted); font:11px var(--font-ui); padding:6px 3px}
+    .pipeline-stage:hover {background:var(--bg-hover)} .pipeline-stage[aria-current=step] {background:var(--accent-bg); border-color:var(--accent); color:var(--text)}
+    .pipeline-stage.failed {color:var(--danger)}
+    @media(min-width:560px) {
+      .agent-grid {grid-template-columns:minmax(0,34%) minmax(0,1fr)}
+      #agentMaster {border-right:1px solid var(--border-soft); padding-right:10px}
+      #agentBack {display:none}
+    }
+    @media(max-width:559px) {
+      .agent-grid.editing #agentMaster, .agent-grid:not(.editing) #agentEditor {display:none}
+      #agentBack {margin-bottom:8px}
+      .agent-grid > * {max-height:max(230px,calc(100dvh - 205px))}
+    }
   </style>
 </head>
 <body>
@@ -1751,14 +1832,15 @@
           <button class="seg-btn" data-view="files" id="filesTabBtn" role="tab" aria-selected="false"><svg width="11" height="11" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4.5 3v10M11.5 3v10M2.5 6h4M9.5 10h4M4.5 4v4"/></svg><span>改动</span><span id="filesCountBadge" class="files-count-badge"></span></button>
         </div>
         <div class="tb-tools">
-          <button id="settingsBtn" class="icon-btn tb-icon-only" title="配置 Pi 默认账号、模型与推理深度" aria-label="配置 Pi 默认账号、模型与推理深度"><svg width="12" height="12" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" aria-hidden="true"><path d="M2 4h3m4 0h5M2 12h7m4 0h1"/><circle cx="7" cy="4" r="2"/><circle cx="11" cy="12" r="2"/></svg></button>
+          <button id="settingsBtn" class="icon-btn tb-icon-only" title="配置 Pi 默认模型与智能体" aria-label="配置 Pi 默认模型与智能体"><svg width="12" height="12" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" aria-hidden="true"><path d="M2 4h3m4 0h5M2 12h7m4 0h1"/><circle cx="7" cy="4" r="2"/><circle cx="11" cy="12" r="2"/></svg></button>
           <button id="searchToggleBtn" class="icon-btn tb-icon-only tb-search" title="搜索对话内容 (Cmd/Ctrl+F)" aria-label="搜索对话内容"><svg width="11.5" height="11.5" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="7" cy="7" r="4.5"/><path d="M10.5 10.5 14 14"/></svg></button>
-          <button id="autoFollowBtn" class="icon-btn on" title="新任务启动时自动切换仓库" aria-label="切换跨仓库自动跟随" aria-pressed="true"><svg width="11" height="11" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="8" cy="8" r="2"/><path d="M4.8 4.8a4.5 4.5 0 0 0 0 6.4M11.2 4.8a4.5 4.5 0 0 1 0 6.4"/></svg><span>跟随</span></button>
+          <button id="autoFollowBtn" class="icon-btn" title="跨会话自动跟随（侧边栏默认关闭，仅显示当前会话）" aria-label="切换跨会话自动跟随" aria-pressed="false"><svg width="11" height="11" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="8" cy="8" r="2"/><path d="M4.8 4.8a4.5 4.5 0 0 0 0 6.4M11.2 4.8a4.5 4.5 0 0 1 0 6.4"/></svg><span>跟随</span></button>
           <button id="refreshBtn" class="icon-btn tb-icon-only" title="立即刷新" aria-label="立即刷新"><svg width="11.5" height="11.5" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M13.5 8a5.5 5.5 0 1 1-1.3-3.55"/><path d="M13.5 2.5v2.8h-2.8"/></svg></button>
         </div>
       </div>
     </div>
 
+    <nav id="pipelineBar" aria-label="流水线阶段" hidden></nav>
     <div id="searchBar" class="search-bar" role="search" aria-label="会话内搜索">
       <input id="searchInput" class="search-input" type="search" placeholder="搜索对话内容… (Enter 下一个 / Esc 关闭)" aria-label="搜索关键词" />
       <span id="searchCount" class="search-count" aria-live="polite">0 / 0</span>
@@ -1784,7 +1866,7 @@
       <div class="bottom-glow-track" aria-hidden="true"><div id="bottomGlow" class="bottom-glow-fill"></div></div>
       <div class="bottom-left" id="bottomMeta"><span class="ft-idle">等待 /pi-exec 任务…</span></div>
       <div class="bottom-right">
-        <button id="configPillBtn" type="button" class="config-pill" title="配置 Pi 默认执行配置" aria-label="配置 Pi 默认执行配置"><span id="configPillText" class="config-pill-text">选择默认配置</span><span id="configPillSource" class="config-pill-source">默认</span></button>
+        <button id="configPillBtn" type="button" class="config-pill" title="配置 Pi 默认执行配置" aria-label="配置 Pi 默认执行配置"><span id="configPillText" class="config-pill-text">选择默认配置</span><span id="configPillSource" class="config-pill-source">默认</span><span id="pillAgents"></span></button>
         <div class="bottom-actions">
           <button id="versionBtn" type="button" class="ft-act-btn ft-act-ver version-btn" title="点击检查 GitHub Release 更新 · 右键切换自动升级" aria-label="检查更新">v__APP_VERSION__</button>
           <button id="cleanBtn" type="button" class="ft-act-btn" title="清理超过 7 天的 .jsonl 日志" aria-label="清理旧日志"><svg width="11" height="11" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 4.5h10M6 4.5V3a1 1 0 0 1 1-1h2a1 1 0 0 1 1 1v1.5M4.5 4.5l.6 8.2a1 1 0 0 0 1 .9h3.8a1 1 0 0 0 1-.9l.6-8.2"/></svg><span>清理</span></button>
@@ -1814,12 +1896,65 @@
   <dialog id="settingsModal" class="settings-modal" aria-labelledby="settingsTitle" aria-describedby="settingsSubtitle">
     <section class="settings-content">
       <header class="settings-heading">
-        <div class="settings-heading-copy"><h2 id="settingsTitle">Pi 默认执行配置</h2><p id="settingsSubtitle">仅选择 Pi 已配置好的账号与模型，不修改 Pi 配置</p></div>
+        <div class="settings-heading-copy"><h2 id="settingsTitle">Pi 执行设置</h2><p id="settingsSubtitle">默认模型供未单独绑定的智能体继承，不修改 Pi 配置。</p></div>
         <div class="settings-heading-actions"><button id="settingsRefreshBtn" class="config-button" type="button">刷新模型</button><button id="settingsCloseBtn" class="config-button subtle" type="button" aria-label="关闭设置" title="关闭设置 (Esc)"><svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" aria-hidden="true"><path d="m4 4 8 8M12 4l-8 8"/></svg></button></div>
       </header>
+      <div class="settings-tabs" role="tablist" aria-label="执行设置">
+        <button id="defaultsTab" role="tab" aria-controls="defaultsPanel" aria-selected="true">默认模型</button>
+        <button id="agentsTab" role="tab" aria-controls="agentsPanel" aria-selected="false" tabindex="-1">智能体 <span id="agentCount">0</span></button>
+      </div>
+      <p id="configWarning" class="config-notice danger" role="alert" hidden></p>
+      <section id="agentDraftPrompt" class="config-notice" aria-label="未保存修改" hidden>
+        <div role="status">当前有未保存修改。</div>
+        <div class="draft-actions"><button id="agentKeepEditing" class="config-button primary" type="button">继续编辑</button><button id="agentDiscardDraft" class="config-button" type="button">放弃修改</button></div>
+      </section>
+      <section id="agentsPanel" role="tabpanel" aria-labelledby="agentsTab" hidden>
+        <div id="agentStatus" role="alert"></div>
+        <fieldset class="agent-grid" id="agentGrid" aria-label="智能体管理">
+          <section id="agentMaster" aria-label="智能体列表">
+            <div class="agent-tools"><button id="agentNew" class="config-button primary">+ 新建智能体</button><button id="agentRestore" class="config-button" hidden>恢复内置</button></div>
+            <div id="agentList"></div>
+          </section>
+          <section id="agentEditor" aria-label="智能体编辑器">
+            <button id="agentBack" class="config-button subtle">← 返回列表</button>
+            <div id="agentConflict" class="config-notice danger" hidden>
+              <p role="alert">此智能体已被其他操作更新。草稿已保留，请加载最新配置后再保存。</p>
+              <button id="agentLoadLatest" class="config-button" type="button">加载最新配置</button>
+            </div>
+            <div id="agentWarning" class="config-notice" role="alert" hidden></div>
+            <section class="agent-section">
+              <div class="agent-pair"><label>名称<input id="agentName" required></label><label>唯一标识<input id="agentId" required maxlength="32" aria-describedby="agentIdHint" spellcheck="false"></label></div>
+              <p class="config-hint" id="agentIdHint">以小写字母或数字开头，最多 32 位：<code>^[a-z0-9][a-z0-9_-]{0,31}$</code></p>
+              <div id="agentColors" role="group" aria-label="角色颜色"></div>
+              <div class="agent-line"><label><input type="checkbox" role="switch" id="agentEnabled"> 启用</label><label><input type="checkbox" role="switch" id="agentAuto"> 允许自动路由</label></div>
+            </section>
+            <section class="agent-section">
+              <div class="config-scope-tabs" role="group" aria-label="模型来源"><button class="config-button" id="agentInherit">继承默认模型</button><button class="config-button" id="agentPinned">指定专属模型</button></div>
+              <div id="agentSelectors" hidden><label>账号<select id="agentProvider"></select></label><label>模型<select id="agentModel"></select></label><div class="config-capabilities" id="agentCaps"></div></div>
+              <p id="agentReviewHint" class="config-hint">建议绑定与执行者不同的模型，形成异构交叉审查。</p>
+              <div id="agentEfforts" class="config-efforts" role="group" aria-label="推理深度"></div><p id="agentEffortHint" class="config-hint"></p>
+            </section>
+            <section class="agent-section">
+              <label>权限沙盒<select id="agentSandbox"><option value="read-only">只读 (read-only)</option><option value="audit">审验只读 (audit)</option><option value="workspace-write">完整读写 (workspace-write)</option></select></label>
+              <p class="config-hint" id="agentBoundary"></p>
+              <details id="agentAdvanced"><summary>高级预算与 MCP</summary><p class="config-hint">留空跟随默认。空闲、轮次和费用设为 0 可关闭限制。</p>
+                <div class="agent-pair"><label>总超时（秒）<input type="number" min="0" step="any" id="agentTimeout"></label><label>空闲超时（秒）<input type="number" min="0" step="any" id="agentIdle"></label><label>最大轮次<input type="number" min="0" id="agentTurns"></label><label>费用上限（美元）<input type="number" min="0" step="any" id="agentCost"></label></div>
+                <label>MCP 服务<select id="agentMcp"><option value="">跟随默认</option><option value="true">禁用</option><option value="false">启用</option></select></label>
+              </details>
+            </section>
+            <section class="agent-section"><div class="agent-line"><label for="agentDescription">说明</label><span class="config-hint" id="descCount"></span></div>
+              <textarea id="agentDescription" rows="3" required aria-describedby="descHint descCount"></textarea><p class="config-hint" id="descHint">10–600 字，供 Antigravity 自动路由，不注入 Pi 系统提示词。</p>
+            </section>
+            <section class="agent-section"><div class="agent-line"><label for="agentGuide">开发指南</label><button id="agentExpand" class="config-button subtle" aria-controls="agentGuide" aria-expanded="false">放大</button></div>
+              <textarea id="agentGuide" spellcheck="false" aria-describedby="guideCount"></textarea><p id="guideCount" class="config-hint"></p>
+            </section>
+            <footer class="agent-actions"><button class="config-button subtle" id="agentReset">恢复内置默认</button><button class="config-button subtle" id="agentDelete">删除</button><button class="config-button" id="agentCopy">复制为新智能体</button><button class="config-button" id="agentCancel">取消</button><button class="config-button primary" id="agentSave">保存</button></footer>
+          </section>
+        </fieldset>
+      </section>
+      <section id="defaultsPanel" role="tabpanel" aria-labelledby="defaultsTab">
       <div class="config-scope-tabs" role="tablist" aria-label="配置作用域"><button id="configGlobalTab" class="config-button" type="button" role="tab" aria-selected="true" aria-controls="configFields">全局默认</button><button id="configRepoTab" class="config-button" type="button" role="tab" aria-selected="false" aria-controls="configFields">当前仓库</button></div>
       <p id="configEnvNotice" class="config-notice" hidden></p>
-      <p id="configWarning" class="config-notice danger" role="alert" hidden></p>
       <fieldset id="configFields" class="config-fields" disabled>
         <div class="config-field"><label for="configProvider">账号（Provider）</label><select id="configProvider"></select></div>
         <div class="config-field"><label for="configModel">模型（Model）</label><select id="configModel" aria-describedby="configCapabilities"></select><div id="configCapabilities" class="config-capabilities"></div></div>
@@ -1828,6 +1963,7 @@
       <p id="configStatus" class="config-status" role="status" aria-live="polite"></p>
       <div class="config-preview"><span>保存配置预览</span><code id="configPreview">正在读取配置…</code></div>
       <footer class="config-actions"><button id="configResetBtn" class="config-button subtle" type="button">恢复跟随 Pi 默认</button><div class="config-actions-right"><button id="configCancelBtn" class="config-button" type="button">取消</button><button id="configSaveBtn" class="config-button primary" type="button">保存配置</button></div></footer>
+      </section>
     </section>
   </dialog>
   <div id="toast" class="toast" role="status" aria-live="polite"></div>

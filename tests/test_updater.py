@@ -2,6 +2,7 @@ import hashlib
 import json
 import os
 import shutil
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -14,6 +15,15 @@ sys.path.insert(0, str(ROOT))
 
 import updater
 from scripts import build_release
+
+
+# Frozen from git tag v1.8.0:updater.py, not the current release manifest.
+V180_MANAGED_PLUGIN_FILES = (
+    'plugin.json', 'assets/logo.svg', 'mcp_config.json', 'server.py', 'board_core.py', 'updater.py',
+    'README.md', 'LICENSE', 'install.sh', 'skills/pi-exec/SKILL.md', 'skills/pi-exec/scripts/pi_exec.py',
+    'skills/pi-exec/references/brief-template.md', 'ui/package.json', 'ui/package-lock.json',
+    'ui/build.mjs', 'ui/src/main.ts', 'ui/src/template.html', 'ui/dist/board.html',
+)
 
 
 def make_fake_plugin(dest: Path, version: str, marker: str = "old") -> Path:
@@ -177,7 +187,63 @@ class UpdaterTests(unittest.TestCase):
         self.assertEqual(updater.get_current_version(plugin), "1.3.1")
         self.assertIn("v131", (plugin / "server.py").read_text(encoding="utf-8"))
         self.assertTrue(os.access(plugin / "skills/pi-exec/scripts/pi_exec.py", os.X_OK))
+        script = 'skills/pi-exec/scripts/pi_exec.py'
+        self.assertIn(script, updater.REQUIRED_UPDATE_FILES)
+        self.assertIn('v131', (plugin / script).read_text(encoding='utf-8'))
         self.assertEqual(link.resolve(), (plugin / "skills/pi-exec/scripts/pi_exec.py").resolve())
+
+    def test_v180_manifest_upgrades_current_release_without_new_files(self):
+        plugin = self.base / 'legacy-install'
+        script = 'skills/pi-exec/scripts/pi_exec.py'
+        for rel in V180_MANAGED_PLUGIN_FILES:
+            path = plugin / rel
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text('old v1.8.0 installation')
+        package = build_release.build_release(self.base / 'release')
+        self.assertEqual(package['version'], '1.8.0')
+        archive = Path(package['archive'])
+        # Replay the old updater's managed-file copy against the actual built ZIP.
+        with zipfile.ZipFile(archive) as release:
+            for rel in V180_MANAGED_PLUGIN_FILES:
+                (plugin / rel).write_bytes(release.read(f'{archive.stem}/{rel}'))
+        self.assertFalse((plugin / script).with_name('agents_core.py').exists())
+        agent_dir = self.base / 'pi-agent'
+        agent_dir.mkdir()
+        (agent_dir / 'models.json').write_text(json.dumps({'providers': {'demo': {
+            'baseUrl': 'https://example.invalid', 'api': 'openai-completions',
+            'models': [{'id': 'demo-model', 'reasoning': True}],
+        }}}))
+        repo = self.base / 'repo'
+        sessions = repo / '.ai' / 'sessions'
+        sessions.mkdir(parents=True)
+        (sessions / 'upgrade.json').write_text(json.dumps(dict(slug='upgrade', conversation_id='upgrade-chat',
+                                                              rounds=[dict(round=1, status='ok')])))
+        env = dict(os.environ, AGY_PI_FLOW_CONFIG=str(self.base / 'config.json'),
+                   PI_CODING_AGENT_DIR=str(agent_dir), XDG_CACHE_HOME=str(self.cache_home), PATH='')
+        for key in ('PYTHONPATH', 'PI_EXEC_DEFAULT_MODEL', 'PI_EXEC_DEFAULT_EFFORT'):
+            env.pop(key, None)
+
+        def run(*args):
+            proc = subprocess.run([sys.executable, *args], cwd=plugin, env=env,
+                                  check=True, capture_output=True, text=True, timeout=15)
+            return json.loads(proc.stdout)
+
+        listed = run(script, 'agents', 'list', '--json')
+        self.assertEqual([a['id'] for a in listed['agents']], ['planner', 'worker', 'reviewer'])
+        code = '''
+import board_core, json, sys
+args = dict(repo=sys.argv[1], slug='upgrade', conversation_id='upgrade-chat', auto_follow_latest=False)
+poll = board_core.tool_poll_pi_progress(args)['structuredContent']
+config = board_core.tool_get_pi_config({'repo': sys.argv[1]})['structuredContent']
+print(json.dumps([poll, config]))
+'''
+        poll, config = run('-c', code, str(repo))
+        self.assertTrue(poll['has_data'])
+        self.assertEqual(poll['state']['status'], 'ok')
+        self.assertEqual(poll['exec_config']['agents_summary']['enabled'], 3)
+        self.assertTrue(config['ok'])
+        self.assertEqual([a['id'] for a in config['agents']], ['planner', 'worker', 'reviewer'])
+        self.assertTrue(config['agents'][0]['resolved']['available'])
 
     def test_apply_update_rejects_bad_sha256_zip_slip_symlink_and_git_checkout(self):
         plugin = make_fake_plugin(self.base / "plugin_sec", "1.3.0", marker="orig")

@@ -173,10 +173,11 @@ for revision in range(6):
         saved = {"conversation_id": "saved"}
         self.assertEqual(pi_exec._resolve_conversation_id(None, saved), "saved")
         with patch.dict(os.environ, {"PI_EXEC_CONVERSATION_ID": "pi"}):
-            self.assertEqual(pi_exec._resolve_conversation_id(None, saved), "pi")
+            self.assertEqual(pi_exec._resolve_conversation_id(None), "pi")
             with patch.dict(os.environ, {"ANTIGRAVITY_CONVERSATION_ID": "agy"}):
-                self.assertEqual(pi_exec._resolve_conversation_id(None, saved), "agy")
-                self.assertEqual(pi_exec._resolve_conversation_id("explicit", saved), "explicit")
+                self.assertEqual(pi_exec._resolve_conversation_id(None), "agy")
+                self.assertEqual(pi_exec._resolve_conversation_id("explicit"), "explicit")
+                self.assertEqual(pi_exec._resolve_conversation_id(None, saved), "saved")
 
     def test_execute_round_persists_conversation_on_start_and_resume(self):
         brief = self.repo / "brief.md"
@@ -206,11 +207,11 @@ for revision in range(6):
             self.assertEqual(result, 0)
             state = self.read_json(pi_exec._slug_session_file_path(self.repo, "alpha"))
             live = self.read_json(pi_exec._live_state_path(self.repo, "alpha"))
-            registry = self.read_json(pi_exec._cache_root() / "runs.json")[f"{self.repo}::alpha"]
+            registry = self.read_json(pi_exec._cache_root() / "runs.json")[f"{self.repo.resolve()}::alpha"]
             for document in (state, live, registry, self.read_json(pi_exec.get_last_run_path())):
                 self.assertEqual(document["conversation_id"], "conversation")
             self.assertEqual(registry["status"], "ok")
-            self.assertEqual(registry["live_state"], str(pi_exec._live_state_path(self.repo, "alpha")))
+            self.assertEqual(registry["live_state"], str(pi_exec._live_state_path(self.repo.resolve(), "alpha")))
         self.assertEqual(len(state["rounds"]), 2)
         self.assertTrue(all(row["conversation_id"] == "conversation" for row in state["rounds"]))
 
@@ -304,7 +305,14 @@ class PiConfigTests(unittest.TestCase):
 
     def test_corrupt_recovery_atomic_lock_and_validation(self):
         self.config.write_text("{broken")
-        self.assertEqual(pi_exec.load_plugin_config(), {})
+        self.assertTrue(pi_exec.load_plugin_config()['config_corrupted'])
+        self.assertTrue(pi_exec.get_effective_config_fast()['config_corrupted'])
+        result = self.save(model='demo/plain')
+        self.assertFalse(result['ok'])
+        self.assertTrue(result['config_corrupted'])
+        self.assertEqual(self.config.read_text(), '{broken')
+        self.cli('config', 'reset', '--all')
+        self.assertFalse(pi_exec.load_plugin_config().get('config_corrupted'))
         with patch.object(pi_exec.fcntl, "flock", wraps=pi_exec.fcntl.flock) as lock:
             self.assertTrue(self.save(model="demo/plain")["ok"])
             self.assertEqual(lock.call_count, 2)
@@ -340,6 +348,307 @@ class PiConfigTests(unittest.TestCase):
         with patch.object(Path, "read_text", guarded):
             pi_exec._write_models_cache(models, entries)
             self.assertIsNotNone(pi_exec._read_models_cache(models))
+
+    def test_v1_migration_preserves_both_config_sections(self):
+        selection = dict(provider='demo', model='repo', effort='max')
+        v1 = dict(version=1, default=selection, repos={str(self.root): selection})
+        self.config.write_text(json.dumps(v1))
+        self.assertEqual(len(self.cli('config', 'show')['agents']), 3)
+        self.assertEqual(json.loads(self.config.read_text()), v1)
+        self.cli('agents', 'delete', 'planner')
+        config = pi_exec.load_plugin_config()
+        self.assertEqual(config['version'], 2)
+        for key in ('default', 'repos'):
+            self.assertEqual(config[key], v1[key])
+        self.save(model='demo/explicit')
+        self.cli('config', 'reset', '--all')
+        self.assertEqual(pi_exec.load_plugin_config()['agents'], config['agents'])
+        self.assertEqual(self.cli('config', 'show')['deleted_builtins'], [dict(id='planner', name='规划师')])
+        self.assertTrue(self.config.with_suffix('.lock').exists())
+
+    def test_agent_cli_lifecycle(self):
+        guide = self.root / '角色 指南.md'
+        guide.write_text('测试角色')
+        row = self.cli('agents', 'add', '--id', 'ci', '--name', 'CI', '--instructions-file', str(guide),
+                       '--model', 'demo/repo', '--effort', '高', '--disabled', '--no-auto-select',
+                       '--no-mcp', '--timeout', '55', '--max-turns', '2')['agent']
+        self.assertEqual(row['developer_instructions'], '测试角色')
+        self.assertFalse(row['enabled'])
+        self.assertTrue(row['no_mcp'])
+        self.assertEqual(row['budget'], dict(timeout=55, max_turns=2))
+        self.assertEqual(len(self.cli('agents', 'list', '--enabled')['agents']), 3)
+        self.cli('agents', 'enable', 'ci')
+        self.cli('agents', 'edit', 'ci', '--inherit-model', '--auto-select', '--color', 'rose')
+        self.assertEqual(self.cli('agents', 'show', 'ci')['agent']['resolved']['model'], 'native')
+        self.cli('agents', 'duplicate', 'ci', '--id', 'ci2')
+        self.cli('agents', 'disable', 'ci2')
+        self.assertEqual(len(self.cli('agents', 'list', '--compact', '--enabled')['agents']), 4)
+        self.cli('agents', 'delete', 'ci2')
+        self.cli('agents', 'show', 'ci2', rc=2)
+        self.cli('agents', 'reset', 'ci', rc=2)
+        self.cli('agents', 'reset', 'worker', '--all', rc=2)
+        self.cli('agents', 'reset', 'worker')
+        self.cli('agents', 'reset', '--all')
+        self.cli('agents', 'reset', '--restore-builtins')
+
+    def test_agent_parse_file_disambiguation_and_aliases(self):
+        row = self.cli('parse', '--raw', '/pi-exec @planner demo/repo:低 修复')
+        self.assertEqual((row['explicit_agent'], row['model'], row['effort'], row['plan']), ('planner', 'repo', 'low', '修复'))
+        self.assertEqual(self.cli('parse', '--raw', '@worker 高 修复')['effort'], 'high')
+        self.assertEqual(self.cli('parse', '--raw', '@reviewer')['effort'], 'high')
+        self.assertIn('worker', self.cli('parse', '--raw', '@missing', rc=2)['available_agents'])
+        (self.root / 'worker').touch()
+        for text in ('@worker 修复', '@dir/file', '@notes.md', '@./plan'):
+            result, rc = pi_exec.parse_raw_args(text, self.catalog, self.root)
+            self.assertEqual(rc, 0, result)
+            self.assertIsNone(result['explicit_agent'])
+            self.assertEqual(result['plan'], text)
+
+    def test_candidates_availability_privacy_fallback(self):
+        core = pi_exec
+        core.toggle_agent('planner', False)
+        core.update_agent('worker', {'auto_select': False})
+        core.update_agent('reviewer', dict(model_mode='pinned', provider='demo', model='repo'), self.catalog)
+        catalog = self.catalog[:2]
+        row, rc = pi_exec.parse_raw_args('修复', catalog)
+        self.assertEqual(rc, 0)
+        self.assertNotIn('developer_instructions', json.dumps(row))
+        self.assertEqual(row['routing_fallback'], 'direct')
+        candidate, = row['routing_candidates']
+        self.assertFalse(candidate['available'])
+        self.assertTrue(candidate['stale_config'])
+        for text, flag in [('@planner', 'agent_disabled'), ('@reviewer demo/native', 'stale_config')]:
+            result, rc = pi_exec.parse_raw_args(text, catalog)
+            self.assertEqual(rc, 2)
+            self.assertTrue(result[flag])
+        self.assertEqual(pi_exec.get_effective_config_fast()['agents_summary']['auto_selectable'], 1)
+
+    def test_sandbox_allowlists(self):
+        for sandbox in ('read-only', 'audit'):
+            for bad in ['write', 'multi_edit', 'notebook_edit', 'apply_patch', 'edit', '+bash', 'powershell', ' ']:
+                self.assertIsNotNone(pi_exec._resolve_tools_arg(sandbox, bad)[1])
+        self.assertIsNotNone(pi_exec._resolve_tools_arg('read-only', 'bash')[1])
+        self.assertEqual(pi_exec._resolve_tools_arg('audit', None), (pi_exec.AUDIT_TOOLS, None))
+        self.assertEqual(pi_exec._resolve_tools_arg('workspace-write', '+bash'), ('+bash', None))
+
+    def run_agent(self, command, *args, rc=0, changed=False, head=False, budget=None, timeout=False,
+                  git=True, session_id='s', observed_model='native', observed_effort='high', observed_session=None,
+                  snapshots=None, head_pair=None, tool_write=None):
+        brief = self.root / '任务.md'
+        brief.write_text('brief')
+        def stub(**kw):
+            self.invocation = kw
+            stream = {'type': 'message_end', 'message': {'role': 'assistant', 'provider': 'demo',
+                      'model': observed_model, 'thinkingLevel': observed_effort, 'stopReason': 'stop', 'content': []}}
+            events = ([{'type': 'session', 'id': observed_session}] if observed_session else []) + [stream]
+            if tool_write is not None:
+                events.append(dict(type='tool_execution_start', toolName='edit', toolCallId='edit-1', args={'path': 'tool.py'}))
+                if tool_write != 'pending':
+                    events.append(dict(type='tool_execution_end', toolCallId='edit-1', isError=tool_write == 'failed'))
+            kw['jsonl_path'].write_text(''.join(json.dumps(event) + '\n' for event in events))
+            return 0, timeout, 'test timeout' if timeout else None, budget, ''
+        after = {'code.py': ('M', 'new')} if changed else {}
+        with patch.object(pi_exec, 'run_pi_subprocess', side_effect=stub), \
+             patch.object(pi_exec, 'check_pi_cli', return_value=(True, 'test')), \
+             patch.object(pi_exec, 'fetch_available_models', return_value=(self.catalog, '', None)) as fetch, \
+             patch.object(pi_exec, 'snapshot_git_state', side_effect=snapshots or [(git, {}), (git, after)]), \
+             patch.object(pi_exec, 'get_git_head', side_effect=head_pair or ['a', 'b' if head else 'a']), \
+             patch.object(pi_exec, 'emit_json') as emit:
+            actual = pi_exec.main([command, '--repo', str(self.root), '--slug', 'review', '--brief-file', str(brief),
+                                   *(['--session-id', session_id] if session_id else []), '--quiet', *args])
+            result = emit.call_args.args[0]
+            self.assertEqual(actual, rc, result)
+            if command == 'resume':
+                fetch.assert_not_called()
+            return result
+
+    def test_snapshot_and_pipeline_resume_lock(self):
+        pi_exec.update_agent('reviewer', {'no_mcp': True, 'developer_instructions': '中文审查指南'})
+        row = self.run_agent('start', '--agent', 'reviewer', '--pipeline-id', 'job', '--stage', 'review',
+                             '--routing-mode', 'pipeline', '--routing-reason', 'test', '--max-turns', '0')
+        self.assertEqual(self.invocation['timeout_sec'], 600)
+        self.assertEqual(self.invocation['max_turns'], 0)
+        self.assertIn('--no-mcp', self.invocation['cmd'])
+        snapshot = Path(row['agent']['instructions_file'])
+        self.assertEqual(snapshot.read_text(), '中文审查指南')
+        self.assertEqual(snapshot.name, f"review.instructions.{row['agent']['instructions_sha256'][:12]}.md")
+        self.assertEqual(row['files_changed'], [])
+        repo = self.root.resolve()
+        registry = json.loads((pi_exec._cache_root() / 'runs.json').read_text())[f'{repo}::review']
+        for doc in (registry, json.loads(pi_exec._slug_session_file_path(repo, 'review').read_text()),
+                    json.loads(pi_exec._live_state_path(repo, 'review').read_text())):
+            self.assertEqual(doc['agent'], row['agent'])
+            self.assertEqual(doc['pipeline'], dict(id='job', stage='review'))
+        pi_exec.delete_agent('reviewer')
+        for flag, value in [('--agent', 'worker'), ('--sandbox', 'workspace-write'), ('--stage', 'build')]:
+            self.assertEqual(self.run_agent('resume', flag, value, rc=2)['status'], 'lock_conflict')
+        resumed = self.run_agent('resume', '--agent', 'reviewer')
+        self.assertEqual(resumed['agent'], row['agent'])
+        cmd = self.invocation['cmd']
+        self.assertEqual(cmd[cmd.index('--append-system-prompt') + 1], str(snapshot))
+        self.assertNotIn('中文审查指南', cmd)
+        snapshot.write_text('unexpected')
+        self.assertEqual(self.run_agent('resume', rc=2)['status'], 'lock_conflict')
+
+    def test_mutation_and_fault_priority(self):
+        for role in ('planner', 'reviewer'):
+            row = self.run_agent('start', '--agent', role, rc=7, changed=True)
+            self.assertTrue(row['mutation_violation'])
+            self.assertIn('code.py', row['error_message'])
+            self.assertIn('mutation_violation', Path(row['artifacts']['marker']).read_text())
+        self.assertEqual(self.run_agent('start', '--agent', 'reviewer', rc=7, head=True)['status'], 'mutation_violation')
+        for code, status, flags in [(6, 'budget_exceeded', dict(budget='turns')),
+                                    (124, 'timeout', dict(timeout=True))]:
+            row = self.run_agent('start', '--agent', 'reviewer', rc=code, changed=True, **flags)
+            self.assertEqual(row['status'], status)
+            state = json.loads(Path(row['artifacts']['slug_session_file']).read_text())
+            live = json.loads(Path(row['artifacts']['live_state']).read_text())
+            for doc in (row, state, state['rounds'][-1], live):
+                self.assertTrue(doc['mutation_violation'])
+                self.assertTrue(doc['agent']['mutation_violation'])
+                self.assertFalse(doc['mutation_check_skipped'])
+        non_git = self.run_agent('start', '--agent', 'reviewer', git=False)
+        self.assertTrue(non_git['mutation_check_skipped'])
+        self.assertFalse(non_git['mutation_violation'])
+        self.assertFalse(self.run_agent('start', '--agent', 'worker', '--effort', 'high', changed=True)['mutation_violation'])
+
+    def test_partial_git_snapshots_do_not_invent_mutations(self):
+        for before, after in ((True, True), (True, False), (False, True), (False, False)):
+            with self.subTest(before=before, after=after):
+                complete = before and after
+                row = self.run_agent('start', '--agent', 'reviewer', rc=7 if complete else 0,
+                                     snapshots=[(before, {'before.py': ('M', 'old')} if before else {}),
+                                                (after, {'after.py': ('M', 'new')} if after else {})])
+                self.assertEqual(row['mutation_check_skipped'], not complete)
+                self.assertEqual(row['mutation_violation'], complete)
+                self.assertEqual(row['files_changed'], ['after.py', 'before.py'] if complete else [])
+        row = self.run_agent('start', '--agent', 'reviewer', snapshots=[(False, {}), (True, {})], head_pair=[None, 'a'])
+        self.assertFalse(row['head_changed'])
+        self.assertFalse(row['mutation_violation'])
+        with patch.object(pi_exec, 'get_committed_files_between', return_value=['commit.py']):
+            row = self.run_agent('start', '--agent', 'reviewer', rc=7, head=True, snapshots=[(False, {}), (True, {})])
+        self.assertTrue(row['head_changed'] and row['mutation_violation'] and row['mutation_check_skipped'])
+        self.assertEqual(row['files_changed'], ['commit.py'])
+    def test_incomplete_audit_only_confirms_completed_successful_tool_writes(self):
+        for outcome in ('success', 'failed', 'pending'):
+            with self.subTest(outcome=outcome):
+                row = self.run_agent('start', '--agent', 'reviewer', rc=124, timeout=True, git=False, tool_write=outcome)
+                self.assertEqual(row['status'], 'timeout')
+                self.assertTrue(row['mutation_check_skipped'])
+                self.assertEqual(row['mutation_violation'], outcome == 'success')
+                self.assertEqual(row['agent']['mutation_violation'], outcome == 'success')
+                self.assertEqual(row['tool_touched_paths'], [] if outcome == 'failed' else ['tool.py'])
+
+    def test_legacy_tool_events_need_successful_end_to_confirm_write(self):
+        start = dict(type='tool_execution_start', toolName='write', args={'path': 'legacy.py'})
+        for ending in (None, False, True):
+            with self.subTest(ending=ending):
+                events = [start]
+                if ending is not None:
+                    events.append(dict(type='tool_execution_end', toolName='write', isError=ending))
+                parsed = pi_exec.parse_jsonl_stream('\n'.join(map(json.dumps, events)))
+                self.assertEqual(parsed['tool_touched_paths'], ['legacy.py'])
+                self.assertEqual(parsed['confirmed_tool_touched_paths'], ['legacy.py'] if ending is False else [])
+
+    def test_bound_resume_rejects_missing_id_and_override_of_default_directory(self):
+        for identity in (dict(agent={'id': 'reviewer'}), dict(pipeline={'id': 'job', 'stage': 'review'})):
+            with self.subTest(identity=identity):
+                path = pi_exec._slug_session_file_path(self.root.resolve(), 'review')
+                path.parent.mkdir(parents=True, exist_ok=True)
+                with patch.object(pi_exec, '_execute_round', side_effect=AssertionError('must not execute')):
+                    path.write_text(json.dumps(dict(identity, session_id=None, session_dir=None)))
+                    self.assertEqual(self.run_agent('resume', '--last', session_id=None, rc=2)['status'], 'lock_conflict')
+                    self.assertIn('run start', self.run_agent('resume', session_id='untrusted', rc=2)['error'])
+                    path.write_text(json.dumps(dict(identity, session_id='locked', session_dir=None)))
+                    self.assertEqual(self.run_agent('resume', '--session-dir', '/tmp', session_id='locked', rc=2)['status'], 'lock_conflict')
+
+    def test_resume_session_identity_lock(self):
+        session_dir = self.root / 'sessions'
+        self.run_agent('start', '--agent', 'reviewer', '--session-dir', str(session_dir),
+                       '--conversation-id', 'original')
+        for flags in [('--last',), ('--conversation-id', 'other'), ('--session-dir', str(self.root))]:
+            self.assertEqual(self.run_agent('resume', *flags, session_id=None, rc=2)['status'], 'lock_conflict')
+        self.assertEqual(self.run_agent('resume', session_id='different', rc=2)['status'], 'lock_conflict')
+        self.assertEqual(self.run_agent('resume', '--last', rc=2)['status'], 'lock_conflict')
+        drift = self.run_agent('resume', observed_session='different', rc=2)
+        self.assertEqual((drift['status'], drift['session_id']), ('lock_conflict', 's'))
+        with patch.dict(os.environ, ANTIGRAVITY_CONVERSATION_ID='other', PI_EXEC_CONVERSATION_ID='also-other'):
+            self.assertEqual(self.run_agent('resume', session_id=None)['conversation_id'], 'original')
+        self.assertIn(str(session_dir.resolve()), self.invocation['cmd'])
+
+    def test_start_rejects_permission_escalation(self):
+        for args in [('--agent', 'reviewer', '--sandbox', 'workspace-write'),
+                     ('--agent', 'planner', '--sandbox', 'audit'),
+                     ('--agent', 'worker', '--stage', 'plan'), ('--stage', 'review')]:
+            self.assertEqual(self.run_agent('start', *args, rc=2)['status'], 'permission_conflict')
+        result = self.run_agent('start', '--agent', 'reviewer', '--sandbox', 'read-only', '--stage', 'plan')
+        self.assertEqual(result['sandbox'], 'read-only')
+
+    def test_auto_candidate_matches_start_with_explicit_overrides(self):
+        for raw, flags, model, effort in [
+            ('demo/plain 修复', ('--model', 'demo/plain'), 'plain', 'off'),
+            ('max 修复', ('--effort', 'max'), 'native', 'max'),
+        ]:
+            result, rc = pi_exec.parse_raw_args(raw, self.catalog, self.root)
+            self.assertEqual(rc, 0, result)
+            self.assertNotIn('developer_instructions', json.dumps(result))
+            for candidate in result['routing_candidates']:
+                row = self.run_agent('start', '--agent', candidate['id'], *flags,
+                                     observed_model=model, observed_effort=effort)
+                self.assertEqual(candidate['resolved_model'], f"{row['locked']['provider']}/{row['locked']['model']}")
+                self.assertEqual(candidate['resolved_effort'], row['locked']['effort'])
+                self.assertTrue(candidate['available'])
+                self.assertFalse(candidate['stale_config'])
+                self.assertEqual(candidate['effort_adjusted'], model == 'plain')
+                self.assertEqual(bool(candidate['warning']), model == 'plain')
+
+    def test_same_slug_lock_is_cross_process_and_released(self):
+        child_code = '''
+import runpy, sys
+from pathlib import Path
+mod = runpy.run_path(sys.argv[1])
+repo = Path(sys.argv[2])
+def locked(**kwargs):
+    print('locked', flush=True)
+    sys.stdin.readline()
+    return 0
+mod['_execute_round'].__globals__['_execute_locked_round'] = locked
+sys.exit(mod['_execute_round'](repo=repo, slug='review', brief_file=repo / 'brief.md'))
+'''
+        command = [sys.executable, '-c', child_code, str(SCRIPT), str(self.root)]
+        # Keep the first process in the actual locked execution wrapper until stdin closes.
+        with subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True) as proc:
+            try:
+                self.assertEqual(proc.stdout.readline().strip(), 'locked')
+                self.assertEqual(self.run_agent('start', '--agent', 'reviewer', rc=2)['status'], 'slug_busy')
+                self.assertFalse((self.root / '.ai' / 'sessions').exists())
+                proc.stdin.close()
+                self.assertEqual(proc.wait(timeout=5), 0)
+            finally:
+                if proc.poll() is None:
+                    proc.kill()
+        self.assertTrue(self.run_agent('start', '--agent', 'reviewer')['ok'])
+
+    def test_instruction_history_keeps_old_digest_and_reads_legacy_snapshot(self):
+        pi_exec.update_agent('reviewer', {'developer_instructions': 'first guide'})
+        first = self.run_agent('start', '--agent', 'reviewer')
+        pi_exec.update_agent('reviewer', {'developer_instructions': 'second guide'})
+        second = self.run_agent('start', '--agent', 'reviewer')
+        first_path = Path(first['agent']['instructions_file'])
+        self.assertNotEqual(first_path, Path(second['agent']['instructions_file']))
+        self.assertEqual(first_path.read_text(), 'first guide')
+        session = Path(second['artifacts']['slug_session_file'])
+        state = json.loads(session.read_text())
+        legacy = session.with_suffix('.instructions.md')
+        legacy.write_text('second guide')
+        state['agent']['instructions_file'] = str(legacy)
+        session.write_text(json.dumps(state))
+        self.assertEqual(self.run_agent('resume')['agent']['instructions_file'], str(legacy))
+
+    def test_overlong_agent_selector(self):
+        result, rc = pi_exec.parse_raw_args('@' + 'x' * 500 + ' 修复', self.catalog, self.root)
+        self.assertEqual(rc, 2)
+        self.assertIn('Invalid', result['error'])
 
     def test_fast_summary_never_uses_catalog_or_subprocess(self):
         self.save(model="demo/global:medium")

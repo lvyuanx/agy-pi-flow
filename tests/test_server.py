@@ -457,16 +457,118 @@ class RoutingTests(unittest.TestCase):
         self.assertEqual(state["slug"], "dead")
         self.assertEqual(state["status"], "interrupted")
 
-    def test_explicit_pair_beats_other_conversation_and_last_run(self):
+    def test_explicit_pair_without_conversation_beats_last_run(self):
         self.register(self.repo, "a", conversation_id="first")
         other = self.register(self.other, "b", conversation_id="second", updated_at=self.now + 20)
         self.write(self.cache / "last_run.json", other)
-        payload = self.payload(repo=str(self.repo), slug="a", conversation_id="second")
+        payload = self.payload(repo=str(self.repo), slug="a", auto_follow=False)
         self.assertEqual((payload["repo"], payload["slug"]), (str(self.repo), "a"))
         self.assertTrue(payload["pinned_repo"])
         self.assertTrue(payload["pinned_slug"])
         self.assertFalse(payload["switched_repo"])
         self.assertEqual({row["repo"] for row in payload["active_runs"]}, {str(self.repo), str(self.other)})
+
+    def test_conversation_isolation_blocks_other_conversations_in_same_repo(self):
+        self.register(self.repo, "task-a", conversation_id="conv-a", updated_at=self.now)
+        self.register(self.repo, "shared", conversation_id="conv-a", updated_at=self.now + 5)
+        self.write(self.repo / ".ai" / "sessions" / "task-a.json", {
+            "slug": "task-a", "conversation_id": "conv-a", "rounds": [{"round": 1, "status": "ok"}],
+        })
+        self.write(self.repo / ".ai" / "sessions" / "shared.json", {
+            "slug": "shared", "conversation_id": "conv-a", "rounds": [{"round": 1, "status": "ok"}],
+        })
+        self.write(self.cache / "last_run.json", {"repo": str(self.repo), "slug": "shared", "conversation_id": "conv-a"})
+
+        # New conversation in the SAME repo (even with colliding slug) sees zero data from conv-a
+        for call_args in (
+            {"repo": str(self.repo), "conversation_id": "conv-b"},
+            {"repo": str(self.repo), "slug": "shared", "conversation_id": "conv-b"},
+        ):
+            payload = server.tool_open_pi_board(call_args)["structuredContent"]
+            self.assertFalse(payload["unbound"])
+            self.assertFalse(payload["has_data"])
+            self.assertTrue(payload["pinned_conversation"])
+            self.assertEqual(payload["conversation_id"], "conv-b")
+            self.assertIsNone(payload["state"])
+            self.assertEqual(payload["rounds"], [])
+            self.assertEqual(payload["tasks_summary"]["tasks"], [])
+            self.assertEqual(payload["active_runs"], [])
+
+        # Once conv-b runs its own task in the same repo, it sees ONLY conv-b tasks
+        self.register(self.repo, "task-b", conversation_id="conv-b", updated_at=self.now + 10)
+        payload_b = server.tool_open_pi_board({"repo": str(self.repo), "slug": "task-b", "conversation_id": "conv-b"})["structuredContent"]
+        self.assertTrue(payload_b["has_data"])
+        self.assertEqual(payload_b["slug"], "task-b")
+        self.assertEqual([t["slug"] for t in payload_b["tasks_summary"]["tasks"]], ["task-b"])
+        self.assertEqual([r["slug"] for r in payload_b["active_runs"]], ["task-b"])
+
+        # Even if evicted from runs.json, repo-local session fallback still isolates by conversation_id
+        self.write(self.repo / ".ai" / "sessions" / "task-b.json", {
+            "slug": "task-b", "conversation_id": "conv-b", "rounds": [{"round": 1, "status": "ok"}],
+        })
+        (self.cache / "runs.json").unlink()
+        evicted_b = server.tool_open_pi_board({"repo": str(self.repo), "conversation_id": "conv-b"})["structuredContent"]
+        self.assertTrue(evicted_b["has_data"])
+        self.assertEqual(evicted_b["slug"], "task-b")
+        self.assertEqual([t["slug"] for t in evicted_b["tasks_summary"]["tasks"]], ["task-b"])
+
+    def test_history_and_tool_detail_are_conversation_scoped(self):
+        ai = self.repo / '.ai'
+        ai.mkdir(exist_ok=True)
+        private = ai / 'private.md'
+        private.write_text('private history')
+        events = ai / 'visible.jsonl'
+        events.write_text(json.dumps(dict(type='tool_execution_start', toolCallId='call', toolName='read', args={})) + '\n')
+        self.write(ai / 'sessions' / 'shared.json', dict(slug='shared', conversation_id='current', rounds=[
+            dict(round=1, conversation_id='other', brief_file=str(private),
+                 artifacts=dict(last_md=str(private), jsonl=str(private))),
+            dict(round=2, conversation_id=None, brief_file=str(private), artifacts=dict(jsonl=str(private))),
+            dict(round=3, conversation_id='', brief_file=str(private), artifacts=dict(last_md=str(private))),
+            dict(round=4, status='ok', artifacts=dict(jsonl=str(events))),
+            dict(round=5, conversation_id='current', status='ok', artifacts=dict(jsonl=str(events))),
+        ]))
+        args = dict(repo=str(self.repo), slug='shared', conversation_id='current')
+        safe = server._core._safe_ai_file
+        def guard(repo, path):
+            self.assertNotEqual(path, str(private))
+            return safe(repo, path)
+        with patch.object(server._core, '_safe_ai_file', side_effect=guard):
+            poll = server.tool_open_pi_board(args)['structuredContent']
+            self.assertEqual([r['round'] for r in poll['rounds']], [4, 5])
+            self.assertNotIn('private history', json.dumps(poll))
+            for number in (4, 5):
+                result = server._core.tool_get_tool_detail(dict(args, round=number, call_id='call'))
+                self.assertEqual(result['structuredContent']['step']['id'], 'call')
+            for params in [*(dict(args, round=n) for n in (1, 2, 3)), dict(args, round=4, conversation_id='other')]:
+                with self.assertRaisesRegex(ValueError, 'Step not found'):
+                    server._core.tool_get_tool_detail(dict(params, call_id='call'))
+
+    def test_empty_open_and_unfollowed_poll_stay_unbound_without_leaking_last_run(self):
+        running = self.register(self.other, "running-other", conversation_id="conv-other", updated_at=self.now)
+        self.write(self.cache / "last_run.json", running)
+        opened = server.tool_open_pi_board({})["structuredContent"]
+        self.assertTrue(opened["unbound"])
+        self.assertFalse(opened["has_data"])
+        self.assertIsNone(opened["repo"])
+        self.assertIsNone(opened["slug"])
+        self.assertIsNone(opened["state"])
+        self.assertEqual(opened["rounds"], [])
+        self.assertEqual(opened["active_runs"], [])
+        self.assertIs(type(opened['unbound_running_count']), int)
+        self.assertEqual(opened['unbound_running_count'], 1)
+        for private in ('running-other', 'conv-other', str(self.other)):
+            self.assertNotIn(private, json.dumps(opened))
+
+        polled = server.tool_poll_pi_progress({"auto_follow_latest": False})["structuredContent"]
+        self.assertTrue(polled["unbound"])
+        self.assertFalse(polled["has_data"])
+        self.assertIsNone(polled["repo"])
+        self.assertEqual(polled["active_runs"], [])
+        self.assertEqual(polled['unbound_running_count'], 1)
+
+        global_follow = server.tool_poll_pi_progress({"auto_follow_latest": True})["structuredContent"]
+        self.assertFalse(global_follow["unbound"])
+        self.assertEqual((global_follow["repo"], global_follow["slug"]), (str(self.other), "running-other"))
 
     def test_conversation_binding_prefers_running_then_latest_and_respects_constraints(self):
         self.register(self.repo, "old", conversation_id="chat", updated_at=self.now - 20)
@@ -657,6 +759,175 @@ class ConfigurationTests(unittest.TestCase):
                 self.assertEqual(payload["exec_config"]["full_id"], "demo/reasoner")
                 self.assertEqual(payload["exec_config"]["source"], "global")
 
+    def test_agent_management_returns_complete_snapshot(self):
+        def manage(action, **fields):
+            result = server.TOOL_HANDLERS['manage_pi_agent'](dict(action=action, repo=str(self.root), **fields))
+            self.assertNotIn('isError', result, result.get('content'))
+            snapshot = result['structuredContent']
+            self.assertEqual(snapshot['repo'], str(self.root.resolve()))
+            self.assertIn('effective', snapshot)
+            self.assertIn('deleted_builtins', snapshot)
+            return {row['id']: row for row in snapshot['agents']}
+
+        initial = server.tool_get_pi_config({})['structuredContent']
+        self.assertEqual([a['id'] for a in initial['agents']], ['planner', 'worker', 'reviewer'])
+        self.assertEqual(initial['deleted_builtins'], [])
+        row = manage('create', id='qa', payload=dict(name='QA', description='Test verification expert',
+                     model_mode='pinned', provider='demo', model='reasoner', effort='高'))['qa']
+        self.assertEqual(row['resolved']['full_id'], 'demo/reasoner')
+        self.assertTrue(row['resolved']['available'])
+        self.assertEqual(manage('update', id='qa', payload={'color': 'cyan'})['qa']['color'], 'cyan')
+        self.assertFalse(manage('toggle', id='qa', enabled=False)['qa']['enabled'])
+        clone = manage('duplicate', source_id='qa', new_id='qa2', new_name='QA2')['qa2']
+        self.assertEqual(clone['name'], 'QA2')
+        self.assertNotIn('qa', manage('delete', id='qa'))
+        row = manage('update', id='worker', payload={'name': 'Coder'})['worker']
+        self.assertEqual(row['customized_fields'], ['name'])
+        self.assertEqual(manage('reset', id='worker')['worker']['customized_fields'], [])
+        self.assertNotIn('planner', manage('delete', id='planner'))
+        self.assertEqual(server.tool_get_pi_config({})['structuredContent']['deleted_builtins'],
+                         [{'id': 'planner', 'name': '规划师'}])
+        self.assertIn('planner', manage('restore_builtins'))
+        self.assertIn('qa2', manage('reset', reset_all=True))
+        self.catalog.pop(0)
+        stale = next(a for a in server.tool_get_pi_config({})['structuredContent']['agents'] if a['id'] == 'qa2')
+        self.assertTrue(stale['resolved']['stale_config'])
+        self.assertFalse(stale['resolved']['available'])
+        self.assertTrue(stale['resolved']['warning'])
+
+    def test_agent_editor_blank_budget_removes_overrides_but_cli_merges(self):
+        core = self.core
+        core.update_agent('planner', {'budget': {'max_cost': 2, 'timeout': 50}})
+        row = core.update_agent('planner', {'budget': {'idle_timeout': 20}})['agent']
+        self.assertEqual(row['budget']['max_cost'], 2)
+        result = server.tool_manage_pi_agent({'action': 'update', 'id': 'planner', 'payload': {'budget': {}}})
+        planner = result['structuredContent']['agents'][0]
+        self.assertEqual(planner['budget'], core.BUILTIN_AGENTS['planner']['budget'])
+        self.assertNotIn('budget', planner['customized_fields'])
+        core.create_agent({'id': 'qa', 'name': 'QA', 'budget': {'timeout': 30, 'max_turns': 12}})
+        result = server.tool_manage_pi_agent({'action': 'update', 'id': 'qa', 'payload': {'budget': {'max_turns': 0}}})
+        self.assertEqual(result['structuredContent']['agents'][-1]['budget'], {'max_turns': 0})
+
+    def test_manage_agent_preserves_revision_conflict_and_latest_snapshot(self):
+        def update(payload, expected):
+            return server.tool_manage_pi_agent(dict(action='update', id='worker', payload=payload,
+                                                   expected_updated_at=expected))
+        first = update({'name': 'First'}, None)['structuredContent']
+        worker = next(a for a in first['agents'] if a['id'] == 'worker')
+        self.assertTrue(worker['updated_at'])
+        rejected = update({'name': 'Stale'}, None)
+        self.assertTrue(rejected['isError'])
+        self.assertTrue(rejected['structuredContent']['conflict'])
+        self.assertEqual(rejected['structuredContent']['agent']['name'], 'First')
+        accepted = update({'color': 'slate'}, worker['updated_at'])['structuredContent']
+        worker = next(a for a in accepted['agents'] if a['id'] == 'worker')
+        self.assertEqual((worker['name'], worker['color']), ('First', 'slate'))
+
+    def test_reject_invalid_agent_operations_without_writes(self):
+        for args in [None, {}, dict(action=[]), dict(action='unknown'), dict(action='delete'),
+                     dict(action='restore_builtins', id='planner'), dict(action='reset', reset_all=1),
+                     dict(action='reset', id='worker', reset_all=True), dict(action='reset'),
+                     dict(action='toggle', id='worker', enabled='false'), dict(action='toggle', id='worker'),
+                     dict(action='create', id='x', payload={'id': 'y', 'name': 'Test'}),
+                     dict(action='create', payload={'id': 'all', 'name': 'Test'}),
+                     dict(action='update', id='worker', payload=[]), dict(action='update', id='worker', payload={}),
+                     dict(action='update', id='worker', payload={'id': 'y'}),
+                     dict(action='update', id='worker', payload={'sandbox': 'unsafe'}),
+                     dict(action='update', id='worker', payload={'builtin': False}),
+                     dict(action='duplicate', source_id='worker'), dict(action='delete', id='worker', repo=123)]:
+            with self.subTest(args=args):
+                result = server.tool_manage_pi_agent(args)
+                self.assertTrue(result['isError'])
+                self.assertFalse(result['structuredContent']['ok'])
+                self.assertIn('智能体', result['structuredContent']['error'])
+                self.assertFalse((self.root / 'config.json').exists())
+
+    def test_pipeline_poll_is_scoped_sorted_lightweight_and_deduplicated(self):
+        def write(slug, stage, role, *, live=False, chat='chat', pipeline='p', created='2026-01-01', status='ok'):
+            doc = dict(slug=slug, conversation_id=chat, created_at=created, updated_at=created,
+                       pipeline=dict(id=pipeline, stage=stage),
+                       agent=dict(id=role, name=role.title(), color='cyan', builtin=True, routing_mode='pipeline',
+                                  routing_reason='high risk', sandbox='audit', instructions_file='PRIVATE'))
+            if live:
+                doc.update(round=1, status=status, pid=os.getpid())
+            else:
+                doc.update(rounds=[dict(round=1, status=status, error_message='audit diff')])
+            path = self.root / '.ai' / ('live' if live else 'sessions') / (slug + '.json')
+            path.parent.mkdir(exist_ok=True, parents=True)
+            path.write_text(json.dumps(doc))
+
+        write('z', 'plan', 'planner')
+        write('a', 'work', 'worker', live=True, status='running', created='2026-02-01')
+        write('b', 'work', 'worker')
+        write('check', 'review', 'reviewer', status='mutation_violation')
+        write('check', 'review', 'reviewer', live=True, status='running')
+        write('other', 'work', 'worker', chat='other')
+        write('unbound', 'work', 'worker', chat=None)
+        write('different', 'work', 'worker', pipeline='else')
+        write('older', 'plan', 'planner', created='2025-01-01')
+        path = self.root / '.ai/sessions/older.json'
+        older = json.loads(path.read_text())
+        older.pop('rounds')
+        path.write_text(json.dumps(dict(older, round=1, status='ok')))
+        with patch.object(self.core, 'fetch_available_models', side_effect=AssertionError('model discovery')), \
+             patch('subprocess.Popen', side_effect=AssertionError('poll spawned process')):
+            for slug in ('check', 'a'):
+                result = server.tool_poll_pi_progress(dict(repo=str(self.root), slug=slug,
+                                                       conversation_id='chat', auto_follow_latest=False))['structuredContent']
+                self.assertEqual(result['exec_config']['agents_summary'], dict(total=3, enabled=3, auto_selectable=3, builtin_deleted_count=0))
+                stages = result['pipeline_stages']
+                self.assertEqual([s['slug'] for s in stages], ['older', 'z', 'b', 'a', 'check'])
+                self.assertTrue(stages[3]['running'])
+                self.assertEqual(stages[-1]['status'], 'mutation_violation')
+                self.assertEqual(stages[0]['agent_name'], 'Planner')
+                self.assertNotIn('PRIVATE', json.dumps(result))
+                for item in (result['state'], result['rounds'][0]):
+                    self.assertEqual(item['pipeline']['id'], 'p')
+                    self.assertEqual(item['agent']['routing_reason'], 'high risk')
+                    self.assertTrue(item['agent']['forbid_mutations'])
+                    self.assertEqual(item['agent']['mutation_violation'], slug == 'check')
+                    self.assertEqual(item['mutation_violation'], slug == 'check')
+
+        unbound = server.tool_poll_pi_progress(dict(repo=str(self.root), slug='unbound',
+                                                   auto_follow_latest=False))['structuredContent']
+        self.assertEqual([stage['slug'] for stage in unbound['pipeline_stages']], ['unbound'])
+
+    def test_poll_normalizes_diff_stats_and_keeps_independent_mutation_flags(self):
+        sessions = self.root / '.ai' / 'sessions'
+        sessions.mkdir(parents=True)
+        invalid_stats = dict(total_files=True, total_added='9', total_deleted=4, files=[None,
+                             dict(path='a.py', added='2', deleted=1), dict(path='b.py', added=-1, deleted=1.5)])
+        (sessions / 'qa.json').write_text(json.dumps(dict(slug='qa', rounds=[
+            dict(round=1, status='ok', mutation_check_skipped=True),
+            dict(round=2, status='timeout', mutation_violation=True, diff_stat=invalid_stats),
+        ])))
+        result = server.tool_poll_pi_progress(dict(repo=str(self.root), slug='qa',
+                                                  auto_follow_latest=False))['structuredContent']
+        self.assertTrue(result['rounds'][0]['mutation_check_skipped'])
+        self.assertFalse(result['rounds'][0]['mutation_violation'])
+        for item in (result['state'], result['rounds'][-1]):
+            self.assertTrue(item['mutation_violation'])
+            self.assertFalse(item['mutation_check_skipped'])
+            stats = item['diff_stat']
+            self.assertEqual((stats['total_files'], stats['total_added'], stats['total_deleted']), (None, None, 4))
+            self.assertEqual([(r['added'], r['deleted']) for r in stats['files']], [(None, 1), (None, None)])
+
+    def test_agent_registry_hot_reload_same_size(self):
+        folder = self.root / 'skills/pi-exec/scripts'
+        folder.mkdir(parents=True)
+        path = folder / 'pi_exec.py'
+        path.write_bytes((ROOT / 'skills/pi-exec/scripts/pi_exec.py').read_bytes())
+        with patch.object(server._core, 'PLUGIN_ROOT', self.root), patch.object(server._core, '_PI_EXEC_CACHE', None), patch.dict(sys.modules):
+            old = server._get_pi_exec()
+            stamp = path.stat()
+            path.write_bytes(path.read_bytes().replace(b'BUILTIN_AGENTS_VERSION = 1', b'BUILTIN_AGENTS_VERSION = 2'))
+            os.utime(path, ns=(stamp.st_atime_ns, stamp.st_mtime_ns + 1))
+            new = server._get_pi_exec()
+            self.assertIsNot(new, old)
+            self.assertEqual(old.BUILTIN_AGENTS_VERSION, 1)
+            self.assertEqual(new.BUILTIN_AGENTS_VERSION, 2)
+            self.assertIs(new, server._get_pi_exec())
+
     def test_dynamic_loader_reloads_same_size_same_second_source(self):
         script = self.root / "skills/pi-exec/scripts/pi_exec.py"
         script.parent.mkdir(parents=True)
@@ -690,10 +961,10 @@ class MCPStdioTests(unittest.TestCase):
         self.assertTrue(all("error" not in reply for reply in replies))
         self.assertEqual(replies[0]["result"]["serverInfo"]["name"], "agy-pi-flow")
         tools = replies[1]["result"]["tools"]
-        self.assertEqual(len(tools), 9)
+        self.assertEqual(len(tools), 10)
         self.assertEqual(
             {tool["name"] for tool in tools if tool.get("_meta", {}).get("ui", {}).get("visibility") == ["app"]},
-            {"poll_pi_progress", "list_pi_tasks", "clean_pi_logs", "get_tool_detail", "check_plugin_update", "install_plugin_update", "get_pi_config", "save_pi_config"},
+            {"poll_pi_progress", "list_pi_tasks", "clean_pi_logs", "get_tool_detail", "check_plugin_update", "install_plugin_update", "get_pi_config", "save_pi_config", "manage_pi_agent"},
         )
         resource = replies[2]["result"]["contents"][0]
         self.assertEqual(resource["uri"], server.APP_URI)
@@ -853,6 +1124,8 @@ class MCPStdioTests(unittest.TestCase):
                 cwd=plugin,
                 env=env,
             )
+            for stream in (proc.stdin, proc.stdout, proc.stderr):
+                self.addCleanup(stream.close)
             self.addCleanup(lambda: (proc.terminate(), proc.wait(timeout=5)) if proc.poll() is None else None)
 
             # 1. Initialize at v1.0.0

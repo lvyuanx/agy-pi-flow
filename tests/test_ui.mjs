@@ -108,7 +108,7 @@ function harness() {
   let timer = 0;
   const context = vm.createContext({App, document, URL, console, Date, HTMLElement: Element, HTMLDetailsElement: Element, HTMLInputElement: Element, HTMLTextAreaElement: Element, Node: {ELEMENT_NODE: 1, TEXT_NODE: 3}, navigator: {clipboard: {writeText: async () => {}}},
     window: {getSelection: document.getSelection, requestAnimationFrame: fn => fn(), setTimeout(fn) {timers.set(++timer, fn); return timer;}, clearTimeout(id) {timers.delete(id);}}});
-  vm.runInContext(js + `\nglobalThis.api = {renderMarkdown, renderInlineMarkdown, highlightCodeLine, sanitizeHref, parseFileLinkTarget, encodeFileUri, renderStep, renderChat, renderChrome, renderRoundNav, wireProseInteractions, pollOnce, applySearchHighlights, openSearch, closeSearch, stepSearch, checkPluginUpdate, installPluginUpdate, toggleAutoUpdate, renderUpdateBanner, renderConfigPill, openConfigModal, loadConfig, saveConfig, closeConfigModal, init, applyPayload, app, el,
+  vm.runInContext(js + `\nglobalThis.api = {loadStepDetail, renderFiles, renderMarkdown, renderInlineMarkdown, highlightCodeLine, sanitizeHref, parseFileLinkTarget, encodeFileUri, renderStep, renderChat, renderChrome, renderRoundNav, wireProseInteractions, pollOnce, applySearchHighlights, openSearch, closeSearch, stepSearch, checkPluginUpdate, installPluginUpdate, toggleAutoUpdate, renderUpdateBanner, renderConfigPill, openConfigModal, loadConfig, saveConfig, closeConfigModal, init, applyPayload, app, el,
     select(repo, slug, follow = false) {currentRepo = repo; currentSlug = slug; autoFollow = follow;},
     setSearch(q) {searchQuery = q; el.searchInput.value = q;},
     state() {return {currentRepo, currentSlug, currentConversationId, autoFollow, initTimer, currentPayload, pollSeq, lastSuccessAt, searchOpen, searchQuery, searchHits, searchIndex, unreadTasks: [...unreadTasks], updateInfo, autoUpdateEnabled};}};`, context);
@@ -259,6 +259,227 @@ const round = overrides => ({round: 1, status: 'ok', running: false, brief_title
 const payload = (slug, extra = {}) => ({repo: '/repo', slug, state: {status: 'ok'}, rounds: [], ...extra});
 function all(node) {return [node, ...(node.children || []).flatMap(all)];}
 
+function agentFixture() {
+  const snap = configFixture();
+  snap.agents = ['planner','worker','reviewer'].map((id,i) => ({
+    id, name:['规划师','执行者','审核者'][i], builtin:true, enabled:i !== 1, auto_select:i !== 1,
+    color:['indigo','emerald','amber'][i], sandbox:['read-only','workspace-write','audit'][i],
+    model_mode:i === 2 ? 'pinned' : 'inherit', provider:i === 2 ? 'a' : null, model:i === 2 ? 'gone' : null,
+    effort:'high', resolved:{full_id:i === 2 ? 'a/gone' : 'a/smart', effort:'high', stale_config:i === 2},
+    description:'仅处理经确认的完整工作计划', developer_instructions:'# Rules', budget:{timeout:600},
+    customized_fields:i === 0 ? ['name'] : [],
+  }));
+  snap.deleted_builtins = [];
+  snap.effective.agents_summary = {enabled:2, total:3};
+  return snap;
+}
+async function openAgents(snap = agentFixture()) {
+  const h = harness(); h.api.select('/repo','task'); h.api.openConfigModal();
+  h.requests[0].resolve({structuredContent:snap}); await settle();
+  const get = id => h.elements.get(id);
+  const click = id => get(id).listeners.click();
+  click('agentsTab');
+  return {...h, get, click, snap, open(i) {get('agentList').children[i].querySelector('.agent-open').listeners.click();},
+    async respond(next) {h.requests.at(-1).resolve({structuredContent:next}); await settle();}};
+}
+
+test('settings tabs expose counts, inheritance, stale pins and narrow list navigation', async () => {
+  const {get, click, open, api} = await openAgents();
+  assert.equal(get('defaultsPanel').hidden, true);
+  assert.equal(get('agentCount').textContent,'2');
+  assert.ok(get('agentCount').classList.contains('stale'));
+  assert.ok(api.el.configPillBtn.classList.contains('warn'));
+  assert.equal(api.el.pillAgents.textContent,'2 智能体');
+  const cards = get('agentList').children;
+  assert.equal(cards.length,3);
+  assert.match(cards[0].textContent,/规划师.*@planner.*内置.*已改.*继承默认 · high.*只读/);
+  assert.ok(cards[1].classList.contains('disabled'));
+  assert.match(cards[1].textContent,/仅 @调用/);
+  assert.match(cards[2].textContent,/失效.*a\/gone/);
+  assert.equal(get('agentGrid').classList.contains('editing'),false);
+  open(2);
+  assert.ok(get('agentGrid').classList.contains('editing'));
+  assert.equal(get('agentReviewHint').hidden,false);
+  assert.equal(get('agentWarning').hidden,false);
+  assert.equal(get('agentSave').disabled,true);
+  click('agentBack'); assert.equal(get('agentGrid').classList.contains('editing'),false);
+  click('defaultsTab'); assert.equal(get('agentsPanel').hidden,true);
+  get('defaultsTab').listeners.keydown({key:'ArrowRight',preventDefault(){}});
+  assert.equal(get('agentsTab').getAttribute('aria-selected'),'true');
+  api.renderConfigPill({agents_summary:{enabled:0}});
+  assert.equal(api.el.pillAgents.textContent,'智能体已全禁用');
+});
+
+test('toggle uses manage_pi_agent once and applies the returned snapshot immediately', async () => {
+  const {get, requests, snap, respond, api} = await openAgents();
+  get('agentList').children[2].querySelector('.agent-switch').listeners.click();
+  assert.equal(requests[1].args.name,'manage_pi_agent');
+  assert.deepEqual({...requests[1].args.arguments},{action:'toggle', id:'reviewer',enabled:false,repo:'/repo'});
+  snap.agents[2].enabled = false; snap.effective.agents_summary.enabled = 1;
+  await respond(snap);
+  assert.equal(requests.length,2);
+  assert.equal(get('agentList').children[2].querySelector('.agent-switch').getAttribute('aria-checked'),'false');
+  assert.equal(api.el.pillAgents.textContent,'1 智能体');
+  assert.equal(api.el.configPillBtn.classList.contains('warn'),false);
+});
+
+test('new agent validates fields and saves identity, guides, sandbox and zero budgets', async () => {
+  const {get, click, requests, snap, respond} = await openAgents();
+  click('agentNew'); click('agentSave'); assert.equal(requests.length,1);
+  assert.match(get('agentStatus').textContent,/标识/);
+  get('agentName').value = '测试'; get('agentId').value = 'qa';
+  get('agentDescription').value = '只负责关键集成测试的独立验收'; get('agentDescription').listeners.input();
+  assert.match(get('descCount').textContent,/14 \/ 600/);
+  get('agentGuide').value = '中文指南'; get('agentGuide').listeners.input();
+  assert.match(get('guideCount').textContent,/4 \/ 16000 · ~\d+ tok/);
+  click('agentExpand'); assert.equal(get('agentExpand').textContent,'收起');
+  get('agentColors').children[3].listeners.click(); get('agentSandbox').value = 'audit'; get('agentSandbox').listeners.change();
+  get('agentTurns').value = '0'; get('agentMcp').value = 'true'; get('agentAuto').checked = false;
+  click('agentSave');
+  const {action,id,payload:p} = requests[1].args.arguments;
+  assert.equal(action,'create'); assert.equal(id,'qa'); assert.equal(p.color,'cyan');
+  assert.equal(p.developer_instructions,'中文指南'); assert.equal(p.sandbox,'audit');
+  assert.equal(p.auto_select,false); assert.equal(p.no_mcp,true); assert.equal(p.budget.max_turns,0);
+  snap.agents.push({...p,id}); await respond(snap);
+  assert.equal(get('agentList').children.length,4); assert.equal(get('agentId').readOnly,true);
+});
+
+test('agent edit pins non-thinking model to off and preserves draft across refresh and save error', async () => {
+  const {open,get,click,requests,snap,respond} = await openAgents(); open(0);
+  click('agentPinned'); get('agentModel').value = 'plain'; get('agentModel').listeners.change();
+  assert.equal(get('agentEfforts').children.filter(x => x.disabled).length,7);
+  assert.match(get('agentEffortHint').textContent,/锁定/);
+  get('agentGuide').value = 'unsaved'; get('agentGuide').listeners.input(); click('settingsRefreshBtn'); await respond(snap);
+  assert.equal(get('agentGuide').value,'unsaved');
+  click('agentSave'); const args = requests.at(-1).args.arguments;
+  assert.equal(args.action,'update'); assert.equal(args.id,'planner'); assert.equal('id' in args.payload,false);
+  assert.equal(args.payload.model_mode,'pinned'); assert.equal(args.payload.model,'plain'); assert.equal(args.payload.effort,'off');
+  await respond({ok:false,error:'绑定不可用'});
+  assert.match(get('agentStatus').textContent,/绑定不可用/); assert.equal(get('agentGrid').disabled,false);
+  get('agentProvider').value = 'b'; get('agentProvider').listeners.change();
+  assert.equal(get('agentModel').value,'other'); assert.match(get('agentCaps').textContent,/支持推理/);
+});
+
+test('dirty draft guards role changes, create, tab switching and closing the settings dialog', async () => {
+  const {open,get,click,api} = await openAgents(); open(0);
+  get('agentName').value = '草稿'; get('agentName').listeners.input();
+  for (const attempt of [() => open(1), () => click('agentNew'), () => click('defaultsTab'), () => click('settingsCloseBtn'),
+    () => api.el.settingsModal.listeners.cancel({preventDefault(){}})]) {
+    attempt();
+    assert.equal(get('agentDraftPrompt').hidden, false);
+    assert.equal(api.el.settingsModal.open, true);
+    assert.equal(get('agentsPanel').hidden, false);
+    assert.equal(get('agentId').value, 'planner');
+    click('agentKeepEditing');
+    assert.equal(get('agentDraftPrompt').hidden, true);
+    assert.equal(get('agentName').value, '草稿');
+  }
+  open(1); click('agentDiscardDraft');
+  assert.equal(get('agentId').value, 'worker');
+  assert.equal(get('agentName').value, '执行者');
+});
+
+test('refresh rebases clean fields, save sends only the draft patch, and conflicts allow explicit reload', async () => {
+  const {open,get,click,requests,snap,respond,api} = await openAgents(); open(0);
+  get('agentName').value = '本地草稿'; get('agentName').listeners.input();
+  const latest = structuredClone(snap);
+  Object.assign(latest.agents[0], {enabled:false, updated_at:'rev-1', developer_instructions:'外部已更新的指南'});
+  click('settingsRefreshBtn'); await respond(latest);
+  assert.equal(get('agentName').value,'本地草稿');
+  assert.equal(get('agentEnabled').checked,false);
+  assert.equal(get('agentGuide').value,'外部已更新的指南');
+  click('agentSave');
+  let args = requests.at(-1).args.arguments;
+  assert.deepEqual({...args.payload},{name:'本地草稿'});
+  assert.equal(args.expected_updated_at,'rev-1');
+  requests.at(-1).resolve({isError:true, structuredContent:{ok:false, conflict:true}}); await settle();
+  assert.equal(get('agentConflict').hidden,false);
+  assert.equal(api.el.settingsModal.open,true);
+  assert.equal(get('agentName').value,'本地草稿');
+  latest.agents[0].updated_at = 'rev-2'; latest.agents[0].developer_instructions = '再次更新';
+  click('agentLoadLatest'); assert.equal(requests.at(-1).args.name, 'get_pi_config'); await respond(latest);
+  assert.equal(get('agentConflict').hidden,true);
+  assert.equal(get('agentGuide').value,'再次更新');
+  click('agentSave'); args = requests.at(-1).args.arguments;
+  assert.equal(args.expected_updated_at,'rev-2');
+  assert.deepEqual({...args.payload},{name:'本地草稿'});
+});
+
+test('toggle rebases the open editor revision, customized styling and reset button without dropping a dirty field', async () => {
+  const {open,get,click,snap,requests,respond} = await openAgents(); open(0);
+  get('agentName').value = '待保存名称'; get('agentName').listeners.input();
+  assert.equal(get('agentReset').hidden,false);
+  get('agentList').children[0].querySelector('.agent-switch').listeners.click();
+  const next = structuredClone(snap);
+  Object.assign(next.agents[0], {enabled:false, customized_fields:[], updated_at:'toggle-rev'});
+  await respond(next);
+  assert.equal(get('agentEnabled').checked,false);
+  assert.equal(get('agentReset').hidden,true);
+  assert.doesNotMatch(get('agentList').children[0].textContent,/已改/);
+  assert.equal(get('agentName').value,'待保存名称');
+  click('agentSave');
+  assert.equal(requests.at(-1).args.arguments.expected_updated_at,'toggle-rev');
+  assert.deepEqual({...requests.at(-1).args.arguments.payload},{name:'待保存名称'});
+});
+
+test('settings expose inherited thinking adjustment, corrupted config and focus invalid budget', async () => {
+  const snap = agentFixture();
+  snap.effective = {...snap.effective, model:'plain', full_id:'a/plain', effort:'off'};
+  snap.agents[0].resolved = {full_id:'a/plain', effort:'off', effort_adjusted:true};
+  snap.config_corrupted = true; snap.config_warning = '配置损坏，请先备份';
+  const {open,get,click,requests} = await openAgents(snap); open(0);
+  assert.equal(get('configWarning').hidden,false);
+  assert.match(get('configWarning').textContent,/配置损坏/);
+  assert.match(get('agentList').children[0].textContent,/配置 high → 当前模型无推理，实际 off/);
+  assert.match(get('agentEffortHint').textContent,/实际 off/);
+  get('agentCost').value = '-1'; get('agentCost').listeners.input(); click('agentSave');
+  assert.equal(requests.length,1);
+  assert.equal(get('agentAdvanced').open,true);
+  assert.equal(get('agentCost').focused,true);
+  assert.match(get('agentStatus').textContent,/不得为负/);
+});
+
+test('copy as new, reset, delete confirmation cancellation and restore use distinct operations', async () => {
+  const {open,get,click,requests,snap,respond} = await openAgents(); open(0);
+  click('agentCopy'); assert.equal(get('agentId').value,'planner-copy'); assert.equal(get('agentId').readOnly,false);
+  assert.equal(get('agentGuide').value,'# Rules'); assert.equal(get('agentDelete').hidden,true);
+  click('agentSave'); assert.equal(requests.at(-1).args.arguments.action,'create'); await respond(snap);
+  open(0); assert.equal(get('agentReset').hidden,false); click('agentReset');
+  assert.equal(requests.at(-1).args.arguments.action,'reset'); await respond(snap);
+  click('agentDelete'); assert.equal(requests.length,3); assert.equal(get('agentDelete').textContent,'确认删除？');
+  click('agentCancel'); open(0); click('agentDelete'); assert.equal(requests.length,3);
+  click('agentDelete'); assert.equal(requests.at(-1).args.arguments.action,'delete');
+  const removed = snap.agents.shift(); snap.deleted_builtins.push(removed); await respond(snap);
+  assert.equal(get('agentRestore').textContent,'恢复内置 (1)'); click('agentRestore');
+  assert.equal(requests.at(-1).args.arguments.action,'restore_builtins');
+  snap.agents.unshift(removed); snap.deleted_builtins = []; await respond(snap);
+  assert.equal(get('agentRestore').hidden,true);
+});
+
+test('assistant identity tooltip and mutation violation alert distinguish audit failures', () => {
+  const {api} = harness(); api.select('/repo','task');
+  const agent = {...agentFixture().agents[2], routing_mode:'pipeline', routing_reason:'独立复验'};
+  api.applyPayload(payload('task',{rounds:[round({agent,status:'mutation_violation',error_message:'changed a.py'})],state:{status:'mutation_violation'}}));
+  const card = api.el.viewChat;
+  const badge = card.querySelector('.agent-badge'); assert.equal(badge.textContent,'审核者');
+  assert.match(badge.getAttribute('title'),/@reviewer.*审验.*流水线.*独立复验/);
+  assert.match(card.textContent,/越权改动.*changed a.py/);
+  assert.ok(card.querySelector('.pi-status-pill').classList.contains('err'));
+  api.applyPayload(payload('task',{rounds:[round({})]})); assert.equal(card.querySelector('.agent-badge'),null);
+});
+
+test('pipeline stages navigate by slug without following and collapse to zero for one stage', async () => {
+  const {api,requests} = harness(); api.select('/repo','work',true);
+  const stages = ['plan','work','review'].map((stage,i) => ({slug:stage,stage,status:['ok','running','error'][i],running:i===1}));
+  api.applyPayload(payload('work',{pipeline_stages:stages}));
+  const bar = api.el.pipelineBar; assert.equal(bar.hidden,false); assert.match(bar.textContent,/plan✓work●review✗/);
+  assert.equal(bar.children[1].getAttribute('aria-current'),'step'); bar.children[0].listeners.click();
+  assert.equal(api.state().currentSlug,'plan'); assert.equal(api.state().autoFollow,false);
+  assert.equal(requests[0].args.arguments.slug,'plan'); assert.equal(requests[0].args.arguments.auto_follow_latest,false);
+  requests[0].resolve({structuredContent:payload('plan',{pipeline_stages:stages.slice(0,1)})}); await settle();
+  assert.equal(bar.hidden,true); assert.equal(bar.children.length,0);
+});
+
 test('tool input alone binds normalized repo, slug and conversation without host result', async () => {
   const {api, requests} = harness();
   api.app.ontoolinput({arguments: {repo: '/repo///', slug: 'mine', conversation_id: 'chat'}});
@@ -299,6 +520,52 @@ test('init delays empty polling and host input or result cancels fallback', asyn
   assert.equal(requests.filter(r => r.args.name === 'poll_pi_progress').length, 1);
 });
 
+test('aux_pane stays strictly session-isolated on empty open while global view auto-follows', async () => {
+  // 1. Side pane (has message capability): empty open stays unbound, autoFollow=false, never leaks other sessions
+  const aux = harness();
+  aux.api.app.getHostCapabilities = () => ({message: {}, updateModelContext: {}});
+  await aux.api.init();
+  assert.equal(aux.api.state().autoFollow, false);
+  assert.equal(aux.api.el.autoFollowBtn.getAttribute('aria-pressed'), 'false');
+  aux.api.app.ontoolresult({structuredContent: {unbound: true, has_data: false, repo: null, slug: null, state: null, rounds: [], active_runs: [], tasks_summary: {tasks_count: 0, grand_tokens: 0, grand_cost: 0, tasks: []}}});
+  assert.equal(aux.api.state().autoFollow, false);
+  assert.match(aux.api.el.viewChat.textContent, /当前会话尚未运行/);
+  assert.equal(aux.api.el.taskSelect.children[0].textContent, '当前会话 · 等待任务');
+  assert.equal(aux.requests.filter(r => r.args.name === 'poll_pi_progress').length, 0);
+
+  // 2. Side pane receives early conversation binding before pi-exec start
+  aux.api.app.ontoolresult({structuredContent: {unbound: false, has_data: false, repo: '/proj/app', slug: 'new_task', conversation_id: 'conv-b', pinned_conversation: true, pinned_repo: true, pinned_slug: true, state: null, rounds: [], active_runs: [], tasks_summary: {tasks_count: 0, grand_tokens: 0, grand_cost: 0, tasks: []}}});
+  assert.equal(aux.api.state().currentConversationId, 'conv-b');
+  assert.match(aux.api.el.viewChat.textContent, /已绑定当前会话 · 准备任务 new_task/);
+  assert.match(aux.api.el.taskSelect.children[0].textContent, /\[app\] new_task · 准备中/);
+
+  // 3. Switching local task inside the same conversation preserves conversation_id
+  aux.api.el.taskSelect.value = 'other_local_task';
+  aux.api.el.taskSelect.dispatchEvent({type: 'change'});
+  const localPoll = aux.requests.find(r => r.args.name === 'poll_pi_progress');
+  assert.equal(localPoll.args.arguments.conversation_id, 'conv-b');
+  assert.equal(localPoll.args.arguments.slug, 'other_local_task');
+  assert.equal(localPoll.args.arguments.auto_follow_latest, false);
+
+  // 4. Turning on manual follow releases conversation, turning off restores boundConversationId
+  aux.api.el.autoFollowBtn.dispatchEvent({type: 'click'});
+  assert.equal(aux.api.state().autoFollow, true);
+  assert.equal(aux.api.state().currentConversationId, null);
+  aux.api.el.autoFollowBtn.dispatchEvent({type: 'click'});
+  assert.equal(aux.api.state().autoFollow, false);
+  assert.equal(aux.api.state().currentConversationId, 'conv-b');
+  assert.equal(aux.api.state().currentRepo, '/proj/app');
+
+  // 5. Global view (no message capability): unbound open automatically enables autoFollow and polls globally
+  const glob = harness();
+  glob.api.app.ontoolresult({structuredContent: {unbound: true, has_data: false, repo: null, slug: null, state: null, rounds: [], active_runs: []}});
+  await glob.api.init();
+  assert.equal(glob.api.state().autoFollow, true);
+  const globPoll = glob.requests.find(r => r.args.name === 'poll_pi_progress');
+  assert.ok(globPoll);
+  assert.equal(globPoll.args.arguments.auto_follow_latest, true);
+});
+
 test('all pin flags disable follow and conversation is released on manual follow', () => {
   for (const pin of ['pinned_repo', 'pinned_slug', 'pinned_conversation']) {
     const {api, requests} = harness();
@@ -314,6 +581,65 @@ test('all pin flags disable follow and conversation is released on manual follow
   }
 });
 
+test('step detail stays scoped to the selected conversation and rejects a response after unbinding', async () => {
+  const {api,requests} = harness();
+  api.applyPayload(payload('a',{pinned_conversation:true,conversation_id:'chat'}));
+  const done = api.loadStepDetail({id:'step'},'a::r1',1);
+  assert.equal(requests[0].args.arguments.conversation_id,'chat');
+  api.el.autoFollowBtn.listeners.click();
+  assert.equal(requests[1].args.arguments.conversation_id,undefined);
+  requests[0].resolve({structuredContent:{step:{id:'step'}}});
+  await assert.rejects(done,/任务已切换/);
+});
+
+test('timeout and audit flags render independently on the round card', () => {
+  const {api} = harness();
+  api.applyPayload(payload('a',{rounds:[round({status:'timeout', error_message:'时间耗尽', mutation_violation:true,
+    agent:{id:'reviewer',name:'审核者',color:'amber',sandbox:'audit',mutation_check_skipped:true}})]}));
+  const chat = api.el.viewChat;
+  assert.match(chat.querySelector('[data-patch-key="error"]').textContent,/TIMEOUT/);
+  assert.match(chat.querySelector('[data-patch-key="mutation-warning"]').textContent,/越权.*禁止自动续跑/);
+  assert.match(chat.querySelector('[data-patch-key="mutation-skipped"]').textContent,/未能完整执行写入审计/);
+});
+
+test('incomplete Git audit remains visible on a failed round without a mutation violation', () => {
+  const {api} = harness();
+  for (const status of ['timeout', 'error']) {
+    api.applyPayload(payload('a', {rounds:[round({status, error_message:'主故障', mutation_check_skipped:true})]}));
+    const chat = api.el.viewChat;
+    assert.match(chat.querySelector('[data-patch-key="error"]').textContent, new RegExp(status.toUpperCase()));
+    assert.match(chat.querySelector('[data-patch-key="mutation-skipped"]').textContent,/未能完整执行写入审计.*前后快照/);
+    assert.equal(chat.querySelector('[data-patch-key="mutation-warning"]'), null);
+  }
+});
+
+test('diff statistics reject non-numeric input without writing it into HTML', () => {
+  const {api} = harness();
+  const value = '<img src=x onerror=alert(1)>';
+  api.renderFiles(payload('a',{state:{diff_stat:{total_added:value,total_deleted:2,
+    files:[{path:'a.py',added:value,deleted:2}]}}}));
+  const files = api.el.viewFiles;
+  assert.match(files.querySelector('.section-head').textContent,/\+0 \/ -2/);
+  const diff = files.querySelector('.diff-nums');
+  assert.equal(diff.innerHTML,'');
+  assert.equal(diff.querySelector('.diff-add').textContent,'+0');
+  assert.equal(diff.querySelector('.diff-del').textContent,'-2');
+});
+
+test('unbound running count offers an isolated one-click follow action and immediately polls', () => {
+  const {api,requests} = harness();
+  api.applyPayload({unbound:true,rounds:[],active_runs:[]});
+  assert.equal(api.el.viewChat.querySelector('.empty-follow'),null);
+  api.applyPayload({unbound:true,unbound_running_count:3,rounds:[],active_runs:[]});
+  const hint = api.el.viewChat.querySelector('.empty-follow');
+  assert.match(hint.textContent,/检测到后台有 3 个正在运行的任务/);
+  const follow = hint.querySelector('button'); assert.equal(follow.textContent,'一键开启跟随查看');
+  follow.listeners.click();
+  assert.equal(api.state().autoFollow,true);
+  assert.equal(requests.at(-1).args.arguments.auto_follow_latest,true);
+  assert.equal(requests.at(-1).args.arguments.conversation_id,undefined);
+});
+
 test('concurrent tasks group across repositories and switch both repo and slug', () => {
   for (const runs of [
     [{repo: '/other', slug: 'b', running: true, round: 2}],
@@ -325,14 +651,14 @@ test('concurrent tasks group across repositories and switch both repo and slug',
     const groups = api.el.taskSelect.children;
     assert.equal(groups.length, 2);
     assert.equal(groups[0].tagName, 'OPTGROUP');
-    assert.equal(groups[0].label, '正在运行（全部会话）');
+    assert.equal(groups[0].label, '正在运行（当前会话）');
     assert.equal(groups[1].label, '当前仓库任务');
     const target = runs.at(-1);
     api.el.taskSelect.value = `${target.repo}::${target.slug}`;
     api.el.taskSelect.dispatchEvent({type: 'change'});
     assert.equal(requests[0].args.arguments.repo, target.repo);
     assert.equal(requests[0].args.arguments.slug, target.slug);
-    assert.equal(requests[0].args.arguments.conversation_id, undefined);
+    assert.equal(requests[0].args.arguments.conversation_id, 'chat');
     assert.equal(requests[0].args.arguments.auto_follow_latest, false);
   }
   const {api} = harness();

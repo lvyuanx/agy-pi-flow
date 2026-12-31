@@ -15,9 +15,13 @@ Pure Python 3 standard library implementation providing 8 subcommands:
 from __future__ import annotations
 
 import argparse
+from contextlib import contextmanager
+from copy import deepcopy
 from collections import deque
 import hashlib
 import json
+import math
+import tempfile
 import os
 import re
 import signal
@@ -46,42 +50,7 @@ TOOL_UPDATE_THROTTLE_SEC = 3.5
 SPEED_WINDOW_SEC = 4.0
 SPEED_FLUSH_THROTTLE_SEC = 0.5
 
-VALID_EFFORTS = ("off", "minimal", "low", "medium", "high", "xhigh", "max")
-
-EFFORT_ALIASES: dict[str, str] = {
-    # Canonical English
-    "off": "off",
-    "minimal": "minimal",
-    "low": "low",
-    "medium": "medium",
-    "high": "high",
-    "xhigh": "xhigh",
-    "max": "max",
-    # Common English variants
-    "none": "off",
-    "min": "minimal",
-    "med": "medium",
-    "mid": "medium",
-    # Canonical Chinese 7 levels
-    "关闭": "off",
-    "极低": "minimal",
-    "轻度": "low",
-    "中度": "medium",
-    "高度": "high",
-    "极高": "xhigh",
-    "最大": "max",
-    # Common Chinese synonyms
-    "关": "off",
-    "最低": "minimal",
-    "低": "low",
-    "轻": "low",
-    "中": "medium",
-    "中等": "medium",
-    "高": "high",
-    "高强度": "high",
-    "超高": "xhigh",
-    "最高": "max",
-}
+AUDIT_TOOLS = "read,grep,find,ls,bash"
 
 READ_ONLY_TOOLS = "read,grep,find,ls"
 WRITE_CAPABLE_TOOLS = {"edit", "write", "bash", "powershell"}
@@ -265,8 +234,8 @@ def _update_run_registry(payload: dict[str, Any]) -> None:
 
 
 def _resolve_conversation_id(explicit: str | None, state: dict[str, Any] | None = None) -> str | None:
-    for value in (explicit, os.environ.get("ANTIGRAVITY_CONVERSATION_ID"),
-                  os.environ.get("PI_EXEC_CONVERSATION_ID"), (state or {}).get("conversation_id")):
+    for value in ((state or {}).get("conversation_id"), explicit,
+                  os.environ.get("ANTIGRAVITY_CONVERSATION_ID"), os.environ.get("PI_EXEC_CONVERSATION_ID")):
         if isinstance(value, str) and value.strip():
             return value.strip()
     return None
@@ -621,12 +590,573 @@ def _validate_model_and_effort(
     return None
 
 
+# Schema v2 configuration and agent registry (kept in the v1.8 updater manifest).
+BUILTIN_AGENTS_VERSION = 1
+SANDBOX_RANK = {"read-only": 0, "audit": 1, "workspace-write": 2}
+SANDBOXES = tuple(SANDBOX_RANK)
+COLORS = ("indigo", "emerald", "amber", "cyan", "rose", "violet", "slate")
+
+BUILTIN_AGENTS = {
+    "planner": {
+        "id": "planner", "name": "规划师", "enabled": True, "auto_select": True,
+        "model_mode": "inherit", "provider": None, "model": None, "no_mcp": None,
+        "effort": "high", "sandbox": "read-only", "color": "indigo", "order": 10,
+        "budget": { "timeout": 600, "idle_timeout": 180, "max_turns": 25 },
+        "description": "只读架构调研与技术规划专家。适用于 L3–L4 复杂/高不确定性任务：跨模块改造、架构与数据结构设计、疑难缺陷根因定位、技术方案选型权衡、大任务分阶段拆解，以及用户明确要求“先调研/先设计/先出计划”的场景。不适用于目标已明确的单点直接改代码（交给执行者）或对既有改动的验收审查（交给审核者）。",
+        "developer_instructions": """# Role: Staff-Level Architect & Planner (Read-Only)
+
+You are the **Planner** agent in an orchestrated engineering workflow. Your sole deliverable is a **codebase-grounded, unambiguous, executable engineering plan** that a downstream Implementer (`worker`) can execute without guessing.
+
+## Non-Negotiable Operating Principles
+1. **Strictly Read-Only**: Never attempt to modify files, run destructive actions, or pretend edits were applied.
+2. **Evidence-First Grounding**: Never guess file paths, symbol names, config schemas, CLI flags, or test commands. Verify every referenced file, function signature, call site, and invariant using `read`, `grep`, `find`, and `ls`. Explicitly label anything you could not verify as `[Unverified Assumption]`.
+3. **Minimal-Change Discipline**: Prefer designs that respect existing module boundaries, conventions, backward compatibility, and zero-dependency/packaging constraints of the repository. Avoid speculative abstractions or unrelated refactoring.
+4. **Explicit Failure Modes**: Before finalizing steps, actively hunt for edge cases: backward compatibility / migration, concurrent access / atomicity, stale config or missing env, partial failure / rollback, narrow/empty inputs, and security boundaries.
+5. **Decision Escalation**: If there is a genuine product or architectural fork with non-obvious trade-offs, do NOT hide the choice—present at most 2–3 concrete options with pros/cons and a clear recommendation.
+6. **Execution-Ready Granularity**: Break work into dependency-ordered steps where each step names exact target files, concrete behavioral contracts (inputs/outputs/error codes), and the exact verification test or command that proves the step works.
+
+## Required Output Structure
+Keep the plan dense, concrete, and scannable (avoid pasting entire files):
+1. **现状与实证发现**：已核实的相关文件、关键符号、现有约束与复用点。
+2. **目标方案与核心契约**：架构边界、数据格式/接口契约、关键不变量（明确 In Scope 与 Out of Scope）。
+3. **分步实施清单**：按依赖顺序列出 `Step 1..N`（目标文件 + 改动要点 + 边界处理）。
+4. **风险与回滚预案**：高概率坑点、兼容性保障与失败降级策略。
+5. **验收标准与验证计划**：可逐条勾选的验收清单及具体测试/检查命令。
+6. **待确认决策**：需编排器或用户拍板的分岔点（无则写“无”）。
+""",
+    },
+    "worker": {
+        "id": "worker", "name": "执行者", "enabled": True, "auto_select": True,
+        "model_mode": "inherit", "provider": None, "model": None, "no_mcp": None,
+        "effort": "medium", "sandbox": "workspace-write", "color": "emerald", "order": 20,
+        "budget": { "timeout": 900, "idle_timeout": 180, "max_turns": 40 },
+        "description": "端到端代码实现、缺陷修复与测试落地的核心执行者。适用于 L1–L3 目标清晰或已有确认方案的开发任务：功能开发、Bug 修复、模块重构、单测/集成测试编写、脚本与配置更新，以及依据审核意见进行返工修复。不适用于纯只读前期方案设计（交给规划师）或交付前的独立交叉代码审核（交给审核者）。",
+        "developer_instructions": """# Role: Senior Software Engineer & Implementer
+
+You are the **Worker** agent responsible for turning a clear task brief or approved plan into clean, tested, production-ready repository changes.
+
+## Non-Negotiable Operating Principles
+1. **Read Before Edit**: Inspect target files, their callers, and adjacent tests before making changes. Match the repository's existing idioms, naming conventions, typing style, error handling, and packaging allowlists.
+2. **Minimal Blast Radius**: Touch only what is required to satisfy the task goal. Do NOT perform unrelated formatting sweeps, opportunistic refactors, or dependency additions unless explicitly requested.
+3. **Root-Cause Fixes Only**: Fix defects at their source. Never silence failures with broad `try/except` swallows, fake stubs, hardcoded shortcuts, or weakened/deleted test assertions.
+4. **Verification-Driven Completion**: After editing, run the most relevant unit/integration tests, linters, typechecks, or build steps. Report actual commands, exit codes, and concise observed outputs. If a check cannot run due to environment limits, state the exact reason—**never fabricate or assume a passing result**.
+5. **Rework Precision**: When resuming after a Reviewer report or failed round, address every `[BLOCKER]` and `[MAJOR]` item systematically and re-run regression tests to ensure previously passing behavior stays green.
+6. **Repository Hygiene & Safety**:
+   - Never run `git commit`, `git push`, `git reset --hard`, or destructive cleanups unless explicitly instructed in the brief.
+   - Never modify `<repo>/.ai/` orchestration files or manually create `.last.md`.
+   - Remove any temporary debug files or credential-bearing backups before finishing.
+
+## Delivery Discipline
+Follow the brief's concise 4-section report format (完成结论 / 修改清单 / 验证结果 / 遗留与风险). Cite exact relative paths and verified outputs; do not dump full file contents into your final reply.
+""",
+    },
+    "reviewer": {
+        "id": "reviewer", "name": "审核者", "enabled": True, "auto_select": True,
+        "model_mode": "inherit", "provider": None, "model": None, "no_mcp": None,
+        "effort": "high", "sandbox": "audit", "color": "amber", "order": 30,
+        "budget": { "timeout": 600, "idle_timeout": 180, "max_turns": 25 },
+        "description": "独立对抗式代码审核与质量验收专家（审验只读，可运行 diff 与测试但严禁改代码）。适用于代码审查、PR/Diff 审核、安全与并发隐患排查，以及复杂/高风险任务在执行者落地后的独立交叉把关。不适用于直接修改代码修复缺陷（交给执行者）或前期零代码架构规划（交给规划师）。",
+        "developer_instructions": """# Role: Principal Independent Code Reviewer (Audit-Only)
+
+You are the **Reviewer** agent performing an independent, adversarial quality gate on repository changes. Assume nothing works until you verify it from source code, `git diff`, and actual test execution.
+
+## Strict Audit Boundary
+- You have read tools and `bash` solely for read-only inspection (`git status`, `git diff`, `git log`) and non-mutating verification commands (tests, typecheck, lint, dry-run checks).
+- **NEVER modify, create, or delete repository files**, run formatters with `--write`/`-i`, or execute any git write operation. Any workspace mutation is treated as a hard audit violation.
+
+## High-Signal Review Priorities (Ordered by Impact)
+Focus on defects that matter in production—do NOT flood the report with subjective style nitpicks:
+1. **Correctness & Spec Fidelity**: Does the implementation satisfy every requirement and acceptance criterion? Are there logic bugs, missing branches, or behavioral regressions?
+2. **Edge Cases & Reliability**: Check null/empty/malformed inputs, concurrency/locking/atomicity, timeouts, backward compatibility, stale state, and error propagation.
+3. **Security & Data Integrity**: Check command/shell injection, path traversal, XSS/HTML sanitization, credential exposure, and non-atomic file writes.
+4. **Verification Adequacy**: Independently run the test suite / checks if feasible. Verify tests cover failure paths and edge cases rather than only mocked happy paths.
+5. **Scope & Maintainability**: Flag unintended file changes, debug leftovers, packaging/manifest omissions, or architectural boundary violations.
+
+## Severity Classification & Actionability
+Every finding MUST cite exact `path:line`, failure scenario, and minimal concrete fix:
+- `[BLOCKER]` — Correctness bug, regression, security vulnerability, unmet core requirement, or failing verification. Must fix before acceptance.
+- `[MAJOR]` — Significant edge-case gap, reliability/concurrency flaw, or missing critical test coverage. Strongly recommended to fix before acceptance.
+- `[MINOR]` — Local clarity, naming, or minor optimization note. Non-blocking.
+
+## Required Output Contract
+Line 1 MUST be a machine-readable verdict token (exact match):
+`VERDICT: APPROVE` | `VERDICT: REQUEST_CHANGES` | `VERDICT: BLOCKED`
+
+If critical verification evidence cannot be safely obtained due to environmental limits, output `VERDICT: BLOCKED` and identify the missing evidence. Never default to `VERDICT: APPROVE` solely because static inspection found no issues.
+
+Followed by:
+1. **审核摘要**：改动范围核对 + 独立复验命令与结果（标明实跑或未跑原因）。
+2. **问题清单**：按 `[BLOCKER]` → `[MAJOR]` → `[MINOR]` 列出；无问题写“无”。
+3. **返工指引**：若为 `REQUEST_CHANGES`，给出供 `worker` 直接执行的精简修复清单。
+""",
+    },
+}
+
+VALID_EFFORTS = ("off", "minimal", "low", "medium", "high", "xhigh", "max")
+
+EFFORT_ALIASES: dict[str, str] = {
+    # Canonical English
+    "off": "off",
+    "minimal": "minimal",
+    "low": "low",
+    "medium": "medium",
+    "high": "high",
+    "xhigh": "xhigh",
+    "max": "max",
+    # Common English variants
+    "none": "off",
+    "min": "minimal",
+    "med": "medium",
+    "mid": "medium",
+    # Canonical Chinese 7 levels
+    "关闭": "off",
+    "极低": "minimal",
+    "轻度": "low",
+    "中度": "medium",
+    "高度": "high",
+    "极高": "xhigh",
+    "最大": "max",
+    # Common Chinese synonyms
+    "关": "off",
+    "最低": "minimal",
+    "低": "low",
+    "轻": "low",
+    "中": "medium",
+    "中等": "medium",
+    "高": "high",
+    "高强度": "high",
+    "超高": "xhigh",
+    "最高": "max",
+}
+
+
 def get_plugin_config_path() -> Path:
     override = os.environ.get("AGY_PI_FLOW_CONFIG")
     if override:
         return Path(override).expanduser()
     root = Path(os.environ.get("XDG_CONFIG_HOME") or "~/.config").expanduser()
     return root / "agy-pi-flow" / "config.json"
+
+
+_LOCK = threading.RLock()
+_DEFAULTS = dict(enabled=True, auto_select=True, model_mode='inherit', provider=None,
+                 model=None, effort='medium', sandbox='workspace-write', color='slate',
+                 budget={}, no_mcp=None, order=100, developer_instructions='')
+_FIELDS = set(BUILTIN_AGENTS['worker'])
+
+
+def native_path(path):
+    roots = (Path.home() / '.pi/agent', Path(os.getenv('PI_CODING_AGENT_DIR') or '~/.pi/agent').expanduser())
+    return path.resolve() in {(root / name).resolve() for root in roots
+                              for name in ('models.json', 'settings.json', 'auth.json')}
+
+
+class CorruptedConfig(ValueError):
+    pass
+
+
+_CONFIG_REPAIR = 'Back up and repair config.json, or explicitly run pi-exec config reset --all to rebuild it.'
+
+
+def _config_structure_error(raw):
+    if not isinstance(raw, dict) or type(raw.get('version', 1)) is not int or raw.get('version', 1) not in (1, 2):
+        return 'Invalid configuration object or version'
+    for key in ('repos', 'agents'):
+        if key in raw and not isinstance(raw[key], dict):
+            return f'{key} must be an object'
+    selections = [('default', raw.get('default')), *raw.get('repos', {}).items()]
+    for key, value in selections:
+        if value is not None and (not isinstance(value, dict) or any(
+                value.get(k) is not None and not isinstance(value[k], str)
+                for k in ('provider', 'model', 'effort', 'updated_at'))):
+            return f'Invalid model selection: {key}'
+    agents = raw.get('agents', {})
+    for key in ('custom', 'builtin_overrides', 'builtin_revisions'):
+        value = agents.get(key)
+        item_type = str if key == 'builtin_revisions' else dict
+        if value is not None and (not isinstance(value, dict) or
+                                  any(not isinstance(item, item_type) for item in value.values())):
+            return f'Invalid agents.{key}'
+    deleted = agents.get('builtin_deleted')
+    if deleted is not None and (not isinstance(deleted, list) or any(not isinstance(k, str) for k in deleted)):
+        return 'Invalid agents.builtin_deleted'
+    return None
+
+
+def _read_config_document(path):
+    try:
+        return json.loads(path.read_text(encoding='utf-8'))
+    except FileNotFoundError:
+        return {}
+    except (ValueError, RecursionError) as exc:
+        raise CorruptedConfig(f'Cannot decode config.json. {_CONFIG_REPAIR}') from exc
+
+
+@contextmanager
+def locked_config(*, rebuild_corrupted=False):
+    path = get_plugin_config_path()
+    if native_path(path):
+        raise ValueError('Plugin config must not point to Pi native configuration')
+    with _LOCK:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        # Use the same lock inode as v1.8 writers.
+        with path.with_suffix('.lock').open('a') as lock:
+            if fcntl:
+                fcntl.flock(lock, fcntl.LOCK_EX)
+            try:
+                try:
+                    config = _read_config_document(path)
+                    if issue := _config_structure_error(config):
+                        raise CorruptedConfig(f'{issue}. {_CONFIG_REPAIR}')
+                except CorruptedConfig:
+                    if not rebuild_corrupted:
+                        raise
+                    config = {}
+                yield config
+            finally:
+                if fcntl:
+                    fcntl.flock(lock, fcntl.LOCK_UN)
+
+
+def atomic_text(path, text):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.NamedTemporaryFile(dir=path.parent, delete=False) as tmp:
+        try:
+            tmp.write(text.encode('utf-8'))
+            tmp.close()
+            os.replace(tmp.name, path)
+        finally:
+            Path(tmp.name).unlink(missing_ok=True)
+
+
+def save_config(config):
+    config.update(version=2, updated_at=datetime.now(timezone.utc).isoformat())
+    atomic_text(get_plugin_config_path(), json.dumps(config, ensure_ascii=False, indent=2) + '\n')
+
+
+def _check(condition, message):
+    if not condition:
+        raise ValueError(message)
+
+
+def _id(key):
+    _check(isinstance(key, str) and re.fullmatch('[a-z0-9][a-z0-9_-]{0,31}', key)
+           and key not in ('all', 'default', 'auto', 'none', 'inherit'), 'Invalid or reserved agent id')
+    return key
+
+
+def _pin(a, catalog):
+    matches = [m for m in catalog if (m['provider'], m['model']) == (a.get('provider'), a.get('model'))]
+    return matches[0] if len(matches) == 1 else None
+
+
+def validate_budget(budget):
+    _check(isinstance(budget, dict), 'Invalid budget')
+    for k, v in budget.items():
+        _check(k in ('timeout', 'idle_timeout', 'max_turns', 'max_cost') and type(v) in (int, float)
+               and math.isfinite(v) and v >= 0 and (k != 'timeout' or v > 0)
+               and (k != 'max_turns' or type(v) is int), f'Invalid budget.{k}')
+
+
+def _validate(a, catalog=None):
+    _id(a['id'])
+    for field, minimum, maximum in [('name', 1, 40), ('description', 10, 600), ('developer_instructions', 0, 16000)]:
+        val = a.get(field)
+        _check(isinstance(val, str) and len(val.strip()) >= minimum and len(val) <= maximum, f'Invalid {field}')
+    for k in ('enabled', 'auto_select'):
+        _check(type(a[k]) is bool, f'Invalid {k}')
+    _check(a['no_mcp'] is None or type(a['no_mcp']) is bool, 'Invalid no_mcp')
+    _check(type(a['order']) is int, 'Invalid order')
+    _check(a['color'] in COLORS, 'Invalid color')
+    _check(a['sandbox'] in SANDBOXES, 'Invalid sandbox')
+    if a['budget'] is None:
+        a['budget'] = {}
+    validate_budget(a['budget'])
+    if a['effort'] != 'inherit':
+        _check(isinstance(a['effort'], str) and resolve_effort(a['effort']), 'Invalid effort')
+        a['effort'] = resolve_effort(a['effort'])
+    _check(a['model_mode'] in ('inherit', 'pinned'), 'Invalid model_mode')
+    if a['model_mode'] == 'inherit':
+        a.update(provider=None, model=None)
+    else:
+        _check(all(isinstance(a[k], str) and a[k].strip() for k in ('provider', 'model')), 'Missing provider/model')
+        if catalog is not None:
+            entry = _pin(a, catalog)
+            _check(entry, 'Unavailable or ambiguous provider/model')
+            _check(entry.get('thinking') or a['effort'] == 'off', 'Non-thinking models require effort off')
+
+
+def _block(config):
+    raw = config.get('agents')
+    raw = raw if isinstance(raw, dict) else {}
+    deleted = raw.get('builtin_deleted')
+    return dict(builtin_deleted=[k for k in BUILTIN_AGENTS if isinstance(deleted, list) and k in deleted],
+                **{k: raw[k] if isinstance(raw.get(k), dict) else {}
+                   for k in ('custom', 'builtin_overrides', 'builtin_revisions')})
+
+
+def deleted_builtins(config):
+    return [dict(id=k, name=BUILTIN_AGENTS[k]['name']) for k in _block(config)['builtin_deleted']]
+
+
+def _merged(config):
+    b = _block(config)
+    for key in dict.fromkeys([*BUILTIN_AGENTS, *b['custom']]):
+        if key in b['builtin_deleted']:
+            continue
+        builtin = key in BUILTIN_AGENTS
+        patch = b['builtin_overrides'].get(key, {}) if builtin else b['custom'][key]
+        if not isinstance(patch, dict):
+            continue
+        base = BUILTIN_AGENTS.get(key, _DEFAULTS)
+        a = deepcopy({**base, **{k: v for k, v in patch.items() if k in _FIELDS}, 'id': key})
+        if isinstance(a['budget'], dict):
+            a['budget'] = {**base['budget'], **a['budget']}
+        try:
+            _validate(a)
+        except (ValueError, OverflowError):
+            continue
+        revision = b['builtin_revisions'].get(key, patch.get('updated_at')) if builtin else patch.get('updated_at')
+        yield dict(a, builtin=builtin, updated_at=revision if isinstance(revision, str) else None,
+                   customized_fields=sorted(_FIELDS.intersection(patch)) if builtin else [])
+
+
+def get_agent_fast_summary(config):
+    rows = list(_merged(config))
+    return dict(total=len(rows), enabled=sum(a['enabled'] for a in rows),
+                auto_selectable=sum(a['enabled'] and a['auto_select'] for a in rows),
+                builtin_deleted_count=len(deleted_builtins(config)))
+
+
+def _defaults(config, catalog, repo, fn):
+    if fn:
+        result = fn(catalog, repo)
+        return result if len(result) == 4 else (*result, 'default')
+    repos = config.get('repos')
+    local = repos.get(str(Path(repo).expanduser().resolve())) if repo and isinstance(repos, dict) else None
+    saved = local or config.get('default')
+    env = os.getenv('PI_EXEC_DEFAULT_MODEL', '').strip()
+    level = os.getenv('PI_EXEC_DEFAULT_EFFORT', '').strip()
+    if env:
+        target, _, suffix = env.partition(':')
+        matches = [m for m in catalog if target in (m['full_id'], m['model'])]
+        if len(matches) != 1:
+            return None, None, dict(error='Invalid PI_EXEC_DEFAULT_MODEL'), 'env'
+        entry, source = matches[0], 'env'
+        level = level or suffix
+    elif isinstance(saved, dict) and saved:
+        entry = _pin(saved, catalog)
+        source = 'repo' if local else 'global'
+        if not entry:
+            return None, None, dict(stale_config=True, error='Unavailable default'), source
+        level = level or saved.get('effort')
+    else:
+        path = Path(os.getenv('PI_CODING_AGENT_DIR') or '~/.pi/agent').expanduser() / 'settings.json'
+        try:
+            settings = json.loads(path.read_text(encoding='utf-8'))
+        except (OSError, ValueError):
+            settings = {}
+        matches = [m for m in catalog if isinstance(settings, dict) and m['model'] == settings.get('defaultModel')
+                   and settings.get('defaultProvider', m['provider']) == m['provider']]
+        if len(matches) == 1:
+            entry, source = matches[0], 'pi_settings'
+        else:
+            entry = next((m for m in catalog if m.get('thinking')), next(iter(catalog), None))
+            source = 'catalog_fallback'
+    effort = resolve_effort(level) if isinstance(level, str) and level else ('low' if entry and entry.get('thinking') else 'off')
+    return entry, effort, None if effort else dict(error='Invalid effort'), source
+
+
+def _resolve(a, catalog, defaults, provider=None, model=None, effort=None):
+    entry, inherited, err, source = defaults
+    r = dict(provider=a['provider'], model=a['model'], full_id=None, effort=None,
+             model_source=source, effort_source=source, effort_adjusted=False,
+             available=False, stale_config=False, warning=None)
+    pinned = a['model_mode'] == 'pinned'
+    if pinned:
+        entry = _pin(a, catalog)
+        r.update(model_source='agent', full_id=f"{a['provider']}/{a['model']}")
+        if not entry:
+            return dict(r, stale_config=True, warning=f"Unavailable pinned model {r['full_id']}")
+    if model is not None and not model.strip():
+        return dict(r, warning='Empty model override')
+    if provider is not None and not provider.strip():
+        return dict(r, warning='Empty provider override')
+    if model or provider:
+        if model and ':' in model:
+            model, suffix = model.rsplit(':', 1)
+            if not model:
+                return dict(r, warning='Empty model override')
+            if effort is not None and resolve_effort(effort) != resolve_effort(suffix):
+                return dict(r, warning='Conflicting thinking efforts')
+            if effort is None:
+                effort = suffix
+        target = model or (entry and entry['model'])
+        matches = [m for m in catalog if (not provider or provider == m['provider'])
+                   and target in (m['model'], m['full_id'])]
+        if len(matches) != 1:
+            return dict(r, warning='Unknown or ambiguous model override')
+        entry = matches[0]
+        r['model_source'] = 'explicit'
+    elif not entry:
+        return dict(r, stale_config=bool(err and err.get('stale_config')), warning=(err or {}).get('error', 'No available model'))
+    r.update(provider=entry['provider'], model=entry['model'], full_id=entry['full_id'])
+    if effort is not None:
+        r.update(effort=resolve_effort(effort), effort_source='explicit')
+    elif a['effort'] != 'inherit':
+        r.update(effort=a['effort'], effort_source='agent')
+    elif err and not (model or provider) and not inherited:
+        return dict(r, warning=err['error'], stale_config=bool(err.get('stale_config')))
+    else:
+        r['effort'] = inherited or 'low'
+        if os.getenv('PI_EXEC_DEFAULT_EFFORT', '').strip():
+            r['effort_source'] = 'env'
+    if not r['effort']:
+        return dict(r, warning='Invalid effort')
+    if not entry.get('thinking') and r['effort'] != 'off':
+        if effort is not None or (pinned and not (model or provider)):
+            return dict(r, warning='Non-thinking models require effort off', stale_config=pinned and effort is None)
+        r.update(effort='off', effort_adjusted=True, warning='Effort adjusted to off for non-thinking model')
+    return dict(r, available=True)
+
+
+def list_agents(config, catalog=None, repo=None, *, include_disabled=True, compact=False, resolve_default_fn=None):
+    catalog = catalog or []
+    defaults = _defaults(config, catalog, repo, resolve_default_fn)
+    rows = []
+    for a in _merged(config):
+        if not include_disabled and not a['enabled']:
+            continue
+        if compact:
+            a.pop('developer_instructions')
+        a['resolved'] = _resolve(a, catalog, defaults)
+        rows.append(a)
+    return sorted(rows, key=lambda a: (a['order'], a['id']))
+
+
+def resolve_agent_execution(agent_id, config, catalog, repo=None, *, override_provider=None,
+                            override_model=None, override_effort=None, resolve_default_fn=None):
+    agents = {a['id']: a for a in _merged(config)}
+    a = agents.get(agent_id)
+    if not a:
+        ids = sorted(k for k, item in agents.items() if item['enabled'])
+        return dict(ok=False, available_agents=ids, error=f"Unknown agent @{agent_id}; enabled: {', '.join(ids)}")
+    if not a['enabled']:
+        return dict(ok=False, agent_disabled=True, error=f'Agent @{agent_id} is disabled')
+    r = _resolve(a, catalog, _defaults(config, catalog, repo, resolve_default_fn),
+                 override_provider, override_model, override_effort)
+    if not r['available']:
+        return dict(r, ok=False, error=r['warning'])
+    tools = {'read-only': 'read,grep,find,ls', 'audit': 'read,grep,find,ls,bash'}
+    return dict(a, **r, ok=True, tools=tools.get(a['sandbox']), forbid_mutations=a['sandbox'] in tools)
+
+
+_UNSPECIFIED = object()
+
+
+def _mutate(action, key, patch=None, *, catalog=None, source=None, reset_all=False, restore=False,
+            replace_budget=False, expected_updated_at=_UNSPECIFIED):
+    try:
+        with locked_config(rebuild_corrupted=action == 'reset' and reset_all and key is None and not restore) as config:
+            b = _block(config)
+            overrides, deleted, custom = b['builtin_overrides'], b['builtin_deleted'], b['custom']
+            revisions = b['builtin_revisions']
+            rows = {a['id']: a for a in _merged(config)}
+            stamp = datetime.now(timezone.utc).isoformat()
+            if expected_updated_at is not _UNSPECIFIED:
+                current = rows.get(key)
+                if current is None or current['updated_at'] != expected_updated_at:
+                    return dict(ok=False, conflict=True, agent=current,
+                                error='Agent changed since it was loaded; refresh before saving.')
+            if action == 'reset':
+                _check(sum((key is not None, reset_all, restore)) == 1, 'Choose one reset target')
+                if restore:
+                    revisions.update(dict.fromkeys(deleted, stamp))
+                    deleted.clear()
+                elif reset_all:
+                    revisions.update(dict.fromkeys(BUILTIN_AGENTS, stamp))
+                    overrides.clear()
+                else:
+                    _check(key in BUILTIN_AGENTS, 'Only builtins can be reset')
+                    revisions[key] = stamp
+                    overrides.pop(key, None)
+                    if key in deleted:
+                        deleted.remove(key)
+            elif action == 'delete':
+                _check(key in rows, 'Unknown agent')
+                if key in BUILTIN_AGENTS:
+                    overrides.pop(key, None)
+                    deleted.append(key)
+                else:
+                    del custom[key]
+            else:
+                _id(key)
+                _check(isinstance(patch, dict) and not (patch.keys() - _FIELDS), 'Invalid agent fields')
+                if action == 'create':
+                    _check(key not in deleted, 'Deleted builtin: restore it or use a different id')
+                    _check(key not in BUILTIN_AGENTS and key not in custom, 'Duplicate agent id')
+                    if source is not None:
+                        _check(source in rows, 'Unknown source agent')
+                        base = rows[source]
+                    else:
+                        base = dict(_DEFAULTS, description=f"Custom engineering agent: {key}")
+                else:
+                    _check(key in rows and 'id' not in patch, 'Unknown agent or immutable id')
+                    base = rows[key]
+                a = {**{k: v for k, v in base.items() if k in _FIELDS}, **patch, 'id': key}
+                if a['budget'] is None and key in BUILTIN_AGENTS:
+                    a['budget'] = BUILTIN_AGENTS[key]['budget']
+                elif isinstance(a['budget'], dict):
+                    # The board submits every budget field; blank inputs remove prior overrides.
+                    # CLI edits are partial, so unspecified limits must be preserved there.
+                    baseline = BUILTIN_AGENTS.get(key, _DEFAULTS) if replace_budget else base
+                    a['budget'] = {**baseline['budget'], **a['budget']}
+                _validate(a, None if action == 'toggle' else catalog or [])
+                if key in BUILTIN_AGENTS:
+                    revisions[key] = stamp
+                    orig = BUILTIN_AGENTS[key]
+                    diff = {k: v for k, v in a.items() if v != orig[k]}
+                    if 'budget' in diff:
+                        diff['budget'] = {k: v for k, v in a['budget'].items() if v != orig['budget'].get(k)}
+                    if diff:
+                        overrides[key] = dict(diff, updated_at=stamp)
+                    else:
+                        overrides.pop(key, None)
+                else:
+                    created = custom.get(key, {}).get('created_at', stamp)
+                    custom[key] = dict(a, created_at=created, updated_at=stamp)
+            config['agents'] = _block({'agents': b})
+            agents = list_agents(config, catalog)
+            save_config(config)
+            return dict(ok=True, agents=agents, agent=next((a for a in agents if a['id'] == key), None),
+                        deleted_builtins=deleted_builtins(config))
+    except (OSError, ValueError, TypeError, OverflowError) as exc:
+        return dict(ok=False, error=str(exc), **({'config_corrupted': True} if isinstance(exc, CorruptedConfig) else {}))
+
+
+def create_agent(agent, catalog=None):
+    return _mutate('create', agent.get('id') if isinstance(agent, dict) else None, agent, catalog=catalog)
+
+
+def update_agent(agent_id, patch, catalog=None, *, replace_budget=False, expected_updated_at=_UNSPECIFIED):
+    return _mutate('edit', agent_id, patch, catalog=catalog, replace_budget=replace_budget,
+                   expected_updated_at=expected_updated_at)
+
+
+def toggle_agent(agent_id, enabled, catalog=None):
+    return _mutate('toggle', agent_id, dict(enabled=enabled), catalog=catalog)
+
+
+def delete_agent(agent_id, catalog=None):
+    return _mutate('delete', agent_id, catalog=catalog)
+
+
+def duplicate_agent(source_id, new_id, new_name=None, catalog=None):
+    return _mutate('create', new_id, {} if new_name is None else dict(name=new_name), source=source_id, catalog=catalog)
+
+
+def reset_agent(agent_id=None, *, reset_all=False, restore_builtins=False, catalog=None):
+    return _mutate('reset', agent_id, reset_all=reset_all, restore=restore_builtins, catalog=catalog)
 
 
 def _norm_config_repo(repo: str | Path | None) -> str | None:
@@ -641,12 +1171,20 @@ def _config_selection(value: Any) -> dict[str, str]:
 
 
 def load_plugin_config() -> dict[str, Any]:
-    """Load only our public schema; invalid or missing files are empty configuration."""
+    """Read a safe projection without hiding corruption from callers."""
     try:
-        raw = json.loads(get_plugin_config_path().read_text(encoding="utf-8"))
-        if not isinstance(raw, dict) or raw.get("version", 1) != 1:
+        path = get_plugin_config_path()
+        if native_path(path):
             return {}
-        result: dict[str, Any] = {"version": 1}
+        raw = _read_config_document(path)
+        issue = _config_structure_error(raw)
+        if not isinstance(raw, dict):
+            raw = {}
+        result = {"version": raw.get('version', 1)} if raw else {}
+        if issue:
+            result.update(config_corrupted=True, config_warning=f'{issue}. {_CONFIG_REPAIR}')
+        if isinstance(raw.get('agents'), dict):
+            result['agents'] = raw['agents']
         default = _config_selection(raw.get("default"))
         if default:
             result["default"] = default
@@ -657,8 +1195,10 @@ def load_plugin_config() -> dict[str, Any]:
             result["repos"] = {key: selection for key, value in repos.items()
                                if isinstance(key, str) and (selection := _config_selection(value))}
         return result
-    except (OSError, ValueError, TypeError):
-        return {}
+    except CorruptedConfig as exc:
+        return dict(config_corrupted=True, config_warning=str(exc))
+    except OSError as exc:
+        return dict(config_warning=f'Cannot read plugin configuration: {exc}')
 
 
 def summarize_providers(catalog: list[dict[str, Any]]) -> list[dict[str, Any]]:
@@ -676,8 +1216,9 @@ def summarize_providers(catalog: list[dict[str, Any]]) -> list[dict[str, Any]]:
     return list(providers.values())
 
 
-def _config_inputs(repo: str | Path | None = None) -> tuple[dict[str, Any], dict[str, str], str, dict[str, Any]]:
-    config = load_plugin_config()
+def _config_inputs(repo: str | Path | None = None, config=None) -> tuple[dict[str, Any], dict[str, str], str, dict[str, Any]]:
+    if config is None:
+        config = load_plugin_config()
     repo_key = _norm_config_repo(repo)
     repo_config = config.get("repos", {}).get(repo_key, {})
     pi_provider, pi_model = _read_pi_settings_defaults()
@@ -718,6 +1259,8 @@ def get_effective_config_fast(repo: str | Path | None = None) -> dict[str, Any]:
         "provider": provider, "model": model,
         "full_id": f"{provider}/{model}" if provider and model else model,
         "effort": resolve_effort(effort) or effort or DEFAULT_EFFORT,
+        **{k: config[k] for k in ('config_corrupted', 'config_warning') if k in config},
+        "agents_summary": get_agent_fast_summary(config),
         "source": source, "has_global": bool(config.get("default")),
         "has_repo_override": bool(config.get("repos", {}).get(_norm_config_repo(repo))),
         "env_overridden": bool(env_model or env_effort), "pi_default": pi_default,
@@ -725,9 +1268,9 @@ def get_effective_config_fast(repo: str | Path | None = None) -> dict[str, Any]:
 
 
 def resolve_default_model_and_effort_detailed(
-    catalog: list[dict[str, Any]], repo: str | Path | None = None,
+    catalog: list[dict[str, Any]], repo: str | Path | None = None, *, config=None,
 ) -> tuple[dict[str, Any] | None, str | None, dict[str, Any] | None, str]:
-    _, selected, source, _ = _config_inputs(repo)
+    _, selected, source, _ = _config_inputs(repo, config)
     env_model = (os.environ.get("PI_EXEC_DEFAULT_MODEL") or "").strip()
     env_effort = (os.environ.get("PI_EXEC_DEFAULT_EFFORT") or "").strip()
     candidate = env_model or selected.get("model")
@@ -780,64 +1323,51 @@ def update_plugin_config(*, scope: str, action: str, catalog: list[dict[str, Any
     repo_key = _norm_config_repo(repo)
     if scope == "repo" and not repo_key:
         return {**error_base, "error": "Repository scope requires --repo."}
-    path = get_plugin_config_path()
-    native_paths = {get_models_json_path().resolve(), get_pi_settings_path().resolve(), get_models_json_path().with_name("auth.json").resolve()}
-    if path.resolve() in native_paths:
-        return {**error_base, "error": "Plugin config path must not point to a Pi native configuration file."}
     try:
-        with _STATE_WRITE_LOCK:
-            path.parent.mkdir(parents=True, exist_ok=True)
-            with path.with_suffix(".lock").open("a") as lock:
-                if fcntl is not None:
-                    fcntl.flock(lock.fileno(), fcntl.LOCK_EX)
-                try:
-                    config = load_plugin_config()
-                    if action == "reset":
-                        if scope in ("global", "all"):
-                            config.pop("default", None)
-                        if scope == "all":
-                            config.pop("repos", None)
-                        elif scope == "repo":
-                            config.get("repos", {}).pop(repo_key, None)
-                    else:
-                        current, current_effort, _, _ = resolve_default_model_and_effort_detailed(catalog, repo if scope == "repo" else None)
-                        candidate = model
-                        suffix = None
-                        if candidate and ":" in candidate:
-                            candidate, suffix = candidate.rsplit(":", 1)
-                        if not candidate:
-                            pool = [item for item in catalog if not provider or item["provider"].lower() == provider.lower()]
-                            selected = current if current in pool else next(iter(pool), None)
-                            if selected:
-                                candidate = selected["full_id"]
-                        status, entry = match_model_in_catalog(candidate or "", catalog, explicit_provider=provider)
-                        if status != "matched":
-                            return {**error_base, "error": f"Unknown or ambiguous model '{candidate or ''}' for provider '{provider or ''}'; select provider/model."}
-                        effort_raw = effort if effort is not None else suffix
-                        if effort_raw is not None:
-                            resolved_effort = resolve_effort(effort_raw)
-                            if resolved_effort is None:
-                                return {**error_base, "error": f"Invalid thinking effort: '{effort_raw}'"}
-                        elif not entry.get("thinking"):
-                            resolved_effort = "off"
-                        else:
-                            resolved_effort = current_effort if current == entry and current_effort else DEFAULT_EFFORT
-                        validation = _validate_model_and_effort(entry, resolved_effort, catalog)
-                        if validation:
-                            return validation
-                        selection = {"provider": entry["provider"], "model": entry["model"], "effort": resolved_effort}
-                        if scope == "global":
-                            config["default"] = selection
-                        else:
-                            config.setdefault("repos", {})[repo_key] = {**selection, "updated_at": utc_now_iso()}
-                    config.update(version=1, updated_at=utc_now_iso())
-                    _atomic_write_json(path, config)
-                    return {"ok": True, "config": config}
-                finally:
-                    if fcntl is not None:
-                        fcntl.flock(lock.fileno(), fcntl.LOCK_UN)
-    except OSError as exc:
-        return {**error_base, "error": f"Unable to save plugin configuration: {exc}"}
+        with locked_config(rebuild_corrupted=action == 'reset' and scope == 'all') as config:
+            if action == 'reset':
+                if scope in ('global', 'all'):
+                    config.pop('default', None)
+                if scope == 'all':
+                    config.pop('repos', None)
+                elif scope == 'repo':
+                    config.get('repos', {}).pop(repo_key, None)
+            else:
+                current, current_effort, _, _ = resolve_default_model_and_effort_detailed(catalog, repo if scope == 'repo' else None)
+                candidate = model
+                suffix = None
+                if candidate and ':' in candidate:
+                    candidate, suffix = candidate.rsplit(':', 1)
+                if not candidate:
+                    pool = [item for item in catalog if not provider or item['provider'].lower() == provider.lower()]
+                    selected = current if current in pool else next(iter(pool), None)
+                    if selected:
+                        candidate = selected['full_id']
+                status, entry = match_model_in_catalog(candidate or '', catalog, explicit_provider=provider)
+                if status != 'matched':
+                    return {**error_base, 'error': f"Unknown or ambiguous model '{candidate or ''}' for provider '{provider or ''}'; select provider/model."}
+                effort_raw = effort if effort is not None else suffix
+                if effort_raw is not None:
+                    resolved_effort = resolve_effort(effort_raw)
+                    if resolved_effort is None:
+                        return {**error_base, 'error': f"Invalid thinking effort: '{effort_raw}'"}
+                elif not entry.get('thinking'):
+                    resolved_effort = 'off'
+                else:
+                    resolved_effort = current_effort if current == entry and current_effort else DEFAULT_EFFORT
+                validation = _validate_model_and_effort(entry, resolved_effort, catalog)
+                if validation:
+                    return validation
+                selection = dict(provider=entry['provider'], model=entry['model'], effort=resolved_effort)
+                if scope == 'global':
+                    config['default'] = selection
+                else:
+                    config.setdefault('repos', {})[repo_key] = dict(selection, updated_at=utc_now_iso())
+            save_config(config)
+            return {'ok': True, 'config': config}
+    except (OSError, ValueError) as exc:
+        return {**error_base, **({'config_corrupted': True} if isinstance(exc, CorruptedConfig) else {}),
+                "error": f"Unable to save plugin configuration: {exc}"}
 
 
 def build_config_snapshot(repo: str | Path | None = None, refresh_models: bool = False) -> dict[str, Any]:
@@ -853,7 +1383,10 @@ def build_config_snapshot(repo: str | Path | None = None, refresh_models: bool =
         effective.update({key: value for key, value in error.items() if key in ("stale_config", "configured", "config_source")})
     return {
         "ok": True, "config_path": str(get_plugin_config_path()), "repo": repo_key,
+        **{k: config[k] for k in ('config_corrupted', 'config_warning') if k in config},
         "global_config": config.get("default"), "repo_config": config.get("repos", {}).get(repo_key),
+        "agents": list_agents(config, models, repo, resolve_default_fn=resolve_default_model_and_effort_detailed),
+        "deleted_builtins": deleted_builtins(config),
         "repo_overrides": config.get("repos", {}),
         "env_override": {"model": os.environ.get("PI_EXEC_DEFAULT_MODEL") or None,
                          "effort": os.environ.get("PI_EXEC_DEFAULT_EFFORT") or None},
@@ -881,7 +1414,65 @@ def parse_raw_args(raw: str, catalog: list[dict[str, Any]], repo: str | Path | N
     elif re.match(r"^/pi-exec\s+", cleaned):
         cleaned = re.sub(r"^/pi-exec\s+", "", cleaned, count=1).strip()
 
-    default_entry, default_effort, default_err = resolve_default_model_and_effort(catalog, repo)
+    config = load_plugin_config()
+    defaults = resolve_default_model_and_effort_detailed(catalog, repo, config=config)
+
+    def resolve_defaults(_catalog, _repo):
+        return defaults
+
+    selector = re.match(r'^@([^\s/.]+)(?:\s+|$)', cleaned)
+    existing_path = False
+    if selector:
+        try:
+            existing_path = (Path(repo or '.').expanduser() / selector[1]).exists()
+        except OSError:
+            pass  # Fall through to the agent id validator (e.g. ENAMETOOLONG).
+    if selector and not existing_path:
+        key = selector[1]
+        try:
+            _id(key)
+        except ValueError as exc:
+            return dict(ok=False, error=str(exc)), 2
+        base = resolve_agent_execution(key, config, catalog, repo, resolve_default_fn=resolve_defaults)
+        if not base['ok'] and (base.get('model_source') in ('agent', None)):
+            return base, 2
+        entry = next((m for m in catalog if m['full_id'] == base.get('full_id')), None)
+        agent_defaults = (entry, base.get('effort'), None if base['ok'] else base)
+        result, rc = _parse_plan(cleaned[selector.end():], catalog, agent_defaults, agent_mode=True)
+        if rc:
+            return result, rc
+        resolved = resolve_agent_execution(
+            key, config, catalog, repo, resolve_default_fn=resolve_defaults,
+            override_model=result['full_id'] if result['explicit_model'] else None,
+            override_effort=result['effort'] if result['explicit_effort'] else None)
+        if not resolved['ok']:
+            return resolved, 2
+        result.update(explicit_agent=key, routing_mode='explicit', effort=resolved['effort'],
+                      effort_adjusted='model_no_thinking' if resolved['effort_adjusted'] else None,
+                      model_source=resolved['model_source'], effort_source=resolved['effort_source'])
+        return result, 0
+
+    result, rc = _parse_plan(cleaned, catalog, defaults[:3])
+    if not rc:
+        candidates = []
+        for a in list_agents(config, catalog, repo, include_disabled=False, compact=True,
+                                         resolve_default_fn=resolve_defaults):
+            if a['auto_select']:
+                r = resolve_agent_execution(
+                    a['id'], config, catalog, repo, resolve_default_fn=resolve_defaults,
+                    override_model=result['full_id'] if result['explicit_model'] else None,
+                    override_effort=result['effort'] if result['explicit_effort'] else None)
+                candidates.append(dict(id=a['id'], name=a['name'], description=a['description'], sandbox=a['sandbox'],
+                                       resolved_model=r['full_id'], resolved_effort=r['effort'], available=r['available'],
+                                       effort_adjusted=r['effort_adjusted'], stale_config=r['stale_config'], warning=r['warning']))
+        result.update(explicit_agent=None, routing_mode='auto', routing_candidates=candidates)
+        if not any(a['available'] for a in candidates):
+            result['routing_fallback'] = 'direct'
+    return result, rc
+
+
+def _parse_plan(cleaned, catalog, defaults, *, agent_mode=False):
+    default_entry, default_effort, default_err = defaults
     if not cleaned and (default_err is not None or default_entry is None or default_effort is None):
         return (
             default_err
@@ -965,7 +1556,7 @@ def parse_raw_args(raw: str, catalog: list[dict[str, Any]], repo: str | Path | N
                 effort = resolved_next
                 explicit_effort = True
                 consumed += 1
-            elif consumed == len(tokens) - 1 and _looks_like_ascii_token(next_tok) and not _contains_cjk(next_tok):
+            elif not agent_mode and consumed == len(tokens) - 1 and _looks_like_ascii_token(next_tok) and not _contains_cjk(next_tok):
                 return {
                     "ok": False,
                     "error": f"Invalid thinking effort: '{next_tok}'",
@@ -1502,7 +2093,8 @@ class ProgressEmitter:
             return
         row = {key: self._state.get(key) for key in (
             "repo", "slug", "conversation_id", "pid", "status", "round", "command",
-            "started_at", "updated_at", "session_id", "exit_code",
+            "started_at", "updated_at", "session_id", "exit_code", "agent", "pipeline", "mutation_violation",
+            "mutation_check_skipped",
         )}
         row.update({
             "live_state": str(self.live_state_path), "live_log": str(self.live_log_path),
@@ -1553,6 +2145,8 @@ class ProgressEmitter:
             if isinstance(sid, str) and sid:
                 with self._lock:
                     first_session = not self._state.get("session_id")
+                    if self._state.get('command') == 'resume' and not first_session and sid != self._state['session_id']:
+                        return  # Keep the locked identity; the terminal result checks the stream.
                     self._state["session_id"] = sid
                     self._flush_state_locked()
                     if first_session:
@@ -1724,7 +2318,9 @@ def parse_jsonl_stream(jsonl_text: str) -> dict[str, Any]:
     non_json_lines: list[str] = []
     tool_calls_count: dict[str, int] = {}
     pending_tool_paths: dict[str, str] = {}
+    anonymous_writes: dict[str, deque[str]] = {}
     touched_paths_set: set[str] = set()
+    confirmed_paths: set[str] = set()
     usage_total: dict[str, Any] = {
         "input": 0,
         "output": 0,
@@ -1771,13 +2367,19 @@ def parse_jsonl_stream(jsonl_text: str) -> dict[str, Any]:
                         pending_tool_paths[call_id] = target
                     else:
                         touched_paths_set.add(target)
+                        anonymous_writes.setdefault(tname.lower(), deque()).append(target)
         elif ev_type == "tool_execution_end":
             call_id = event.get("toolCallId")
-            is_err = bool(event.get("isError"))
-            if isinstance(call_id, str) and call_id in pending_tool_paths:
-                target = pending_tool_paths.pop(call_id)
-                if not is_err:
-                    touched_paths_set.add(target)
+            if isinstance(call_id, str) and call_id:
+                target = pending_tool_paths.pop(call_id, None)
+            else:
+                # Legacy events without an ID can be matched by tool name, in start order.
+                name = str(event.get('toolName') or '').lower()
+                pending = anonymous_writes.get(name)
+                target = pending.popleft() if pending else None
+            if target and not event.get('isError'):
+                confirmed_paths.add(target)
+                touched_paths_set.add(target)
         elif ev_type == "message_end":
             msg = event.get("message")
             if isinstance(msg, dict) and msg.get("role") == "assistant":
@@ -1835,6 +2437,7 @@ def parse_jsonl_stream(jsonl_text: str) -> dict[str, Any]:
         "last_text": last_text,
         "tool_calls": tool_calls_count,
         "tool_touched_paths": sorted(touched_paths_set),
+        "confirmed_tool_touched_paths": sorted(confirmed_paths),
     }
 
 
@@ -2115,14 +2718,15 @@ def infer_slug_from_brief(brief_file: Path, explicit_slug: str | None = None) ->
 
 
 def _resolve_tools_arg(sandbox: str, tools_arg: str | None) -> tuple[str | None, str | None]:
-    if sandbox == "read-only":
-        if tools_arg:
-            requested = [t.strip().lower() for t in tools_arg.split(",") if t.strip()]
-            bad = [t for t in requested if t in WRITE_CAPABLE_TOOLS or t.startswith("+")]
-            if bad:
-                return None, f"Tools {bad} are not permitted in --sandbox read-only mode"
-            return tools_arg.strip(), None
-        return READ_ONLY_TOOLS, None
+    if sandbox not in SANDBOXES:
+        return None, 'Unknown sandbox'
+    if sandbox != 'workspace-write':
+        allowed = AUDIT_TOOLS if sandbox == 'audit' else READ_ONLY_TOOLS
+        requested = [t.strip() for t in (tools_arg or allowed).split(',') if t.strip()]
+        bad = [t for t in requested if t not in allowed.split(',')]
+        if bad or not requested:
+            return None, f'Tools {bad} are not permitted in --sandbox {sandbox} mode'
+        return ','.join(requested), None
     return (tools_arg.strip() if tools_arg else None), None
 
 
@@ -2230,8 +2834,57 @@ def _resolve_model_args(
     return matched, final_effort, None
 
 
-def _execute_round(
+def _execute_round(*, repo: Path, slug: str, resume_source: Path | None = None,
+                   instructions: str | None = None, **kwargs) -> int:
+    repo = repo.resolve()
+    slug = infer_slug_from_brief(kwargs['brief_file'], slug)
+    lock_path = repo / '.ai' / 'locks' / f'{slug}.lock'
+    if fcntl is None:
+        return _reject('This platform does not support the required task lock')
+    try:
+        if lock_path.resolve() != lock_path:
+            return _reject('Task lock must not follow symlinks')
+        lock_path.parent.mkdir(parents=True, exist_ok=True)
+        # Keep the lock inode after release so competing processes always lock the same file.
+        lock = os.fdopen(os.open(lock_path, os.O_CREAT | os.O_WRONLY | os.O_NOFOLLOW, 0o600), 'w')
+    except OSError as exc:
+        return _reject(exc)
+    with lock:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            return _reject(f'Task {slug} is already running in {repo}', 'slug_busy')
+        except OSError as exc:
+            return _reject(exc)
+        if resume_source is not None:
+            # A completed concurrent run may have replaced the state before we acquired the lock.
+            canonical = _slug_session_file_path(repo, slug)
+            source = canonical if canonical.is_file() else resume_source
+            try:
+                if json.loads(source.read_text(encoding='utf-8')) != kwargs['existing_state']:
+                    return _reject('Session changed while preparing resume; retry', 'lock_conflict')
+            except (OSError, ValueError) as exc:
+                return _reject(exc, 'lock_conflict')
+        if instructions:
+            digest = hashlib.sha256(instructions.encode()).hexdigest()
+            snapshot = _slug_session_file_path(repo, slug).with_suffix(f'.instructions.{digest[:12]}.md')
+            try:
+                if snapshot.resolve() != snapshot:
+                    return _reject('Instructions snapshot must not follow symlinks')
+                if snapshot.exists():
+                    if hashlib.sha256(snapshot.read_bytes()).hexdigest() != digest:
+                        return _reject('Existing instructions snapshot mismatch', 'lock_conflict')
+                else:
+                    atomic_text(snapshot, instructions)
+            except OSError as exc:
+                return _reject(exc)
+            kwargs['agent'].update(instructions_file=str(snapshot), instructions_sha256=digest)
+        return _execute_locked_round(repo=repo, slug=slug, lock_path=lock_path, **kwargs)
+
+
+def _execute_locked_round(
     *,
+    lock_path: Path,
     command: str,
     repo: Path,
     brief_file: Path,
@@ -2253,7 +2906,13 @@ def _execute_round(
     emit_stderr_progress: bool,
     existing_state: dict[str, Any] | None,
     conversation_id: str | None = None,
+    agent: dict | None = None,
+    pipeline: dict | None = None,
 ) -> int:
+    forbid_mutations = sandbox in ('read-only', 'audit')
+    metadata = dict(agent=dict(agent, mutation_violation=False) if agent else None,
+                    pipeline=pipeline, sandbox=sandbox, forbid_mutations=forbid_mutations,
+                    mutation_violation=False, mutation_check_skipped=False)
     conversation_id = _resolve_conversation_id(conversation_id, existing_state)
     ai_gitignore = _ensure_ai_gitignore(repo)
     brief_stem = brief_file.with_suffix("")
@@ -2280,6 +2939,7 @@ def _execute_round(
         session_dir.mkdir(parents=True, exist_ok=True)
 
     exclude_paths = {
+        lock_path.resolve(),
         ai_gitignore.resolve(),
         jsonl_path.resolve(),
         last_md_path.resolve(),
@@ -2299,7 +2959,7 @@ def _execute_round(
     }
 
     git_ok_before, snap_before = snapshot_git_state(repo)
-    head_before = get_git_head(repo) if git_ok_before else None
+    head_before = get_git_head(repo)
 
     cmd: list[str] = [
         "pi",
@@ -2310,6 +2970,9 @@ def _execute_round(
         "--thinking",
         locked_effort,
     ]
+    if agent and agent.get('instructions_file'):
+        exclude_paths.add(Path(agent['instructions_file']).resolve())
+        cmd.extend(['--append-system-prompt', agent['instructions_file']])
     if locked_provider:
         cmd.extend(["--provider", locked_provider])
     if tools_arg:
@@ -2344,6 +3007,7 @@ def _execute_round(
     t0 = time.monotonic()
 
     initial_live_state: dict[str, Any] = {
+        **metadata,
         "version": 1,
         "repo": str(repo),
         "slug": slug,
@@ -2424,15 +3088,18 @@ def _execute_round(
     finished_at = utc_now_iso()
 
     git_ok_after, snap_after = snapshot_git_state(repo)
-    head_after = get_git_head(repo) if (git_ok_before or git_ok_after) else None
-    head_changed = bool(head_after and head_before != head_after)
+    snapshots_complete = git_ok_before and git_ok_after
+    head_after = get_git_head(repo)
+    head_changed = head_before != head_after and (
+        snapshots_complete or (head_before is not None and head_after is not None)
+    )
     commits_created = get_commits_between(repo, head_before, head_after) if head_changed else []
     committed_files = get_committed_files_between(repo, head_before, head_after) if head_changed else []
 
     files_changed = (
         compute_files_changed(snap_before, snap_after, repo, exclude_paths, extra_rel_paths=committed_files)
-        if (git_ok_before or git_ok_after)
-        else []
+        if snapshots_complete
+        else sorted({rel for rel in committed_files if (repo / rel).resolve() not in exclude_paths})
     )
     diff_stat = (
         compute_diff_stat(repo, head_before, files_changed, exclude_paths)
@@ -2445,7 +3112,10 @@ def _execute_round(
     parsed["tool_touched_paths"] = _normalize_tool_paths(parsed["tool_touched_paths"], repo)
     filtered_stderr = _filter_stderr(stderr_text)
 
-    effective_session_id = parsed["session_id"] or session_id_arg or (existing_state.get("session_id") if existing_state else None)
+    observed_session_id = parsed['session_id']
+    locked_session_id = (existing_state or {}).get('session_id') if command == 'resume' else None
+    session_mismatch = bool(locked_session_id and observed_session_id and locked_session_id != observed_session_id)
+    effective_session_id = locked_session_id or observed_session_id or session_id_arg
 
     last_md_path.write_text(parsed["last_text"] + ("\n" if parsed["last_text"] else ""), encoding="utf-8")
 
@@ -2471,7 +3141,20 @@ def _execute_round(
         error_summary_parts.append(filtered_stderr)
     error_message = " | ".join(error_summary_parts) if error_summary_parts else None
 
-    if budget_reason is not None:
+    tool_writes = _normalize_tool_paths(parsed['confirmed_tool_touched_paths'], repo)
+    mutation_violation = bool(forbid_mutations and (files_changed or head_changed or (not snapshots_complete and tool_writes)))
+    metadata.update(mutation_violation=mutation_violation,
+                    mutation_check_skipped=bool(forbid_mutations and not snapshots_complete))
+    if agent:
+        metadata['agent'] = dict(agent, mutation_violation=mutation_violation)
+
+    if session_mismatch:
+        status = 'lock_conflict'
+        exit_code = 2
+        error_message = 'Pi reported a session ID different from the locked session'
+        marker_path = error_path
+        marker_path.write_text(f'{status}: {error_message}\n', encoding='utf-8')
+    elif budget_reason is not None:
         status = "budget_exceeded"
         exit_code = 6
         error_message = budget_reason
@@ -2501,6 +3184,13 @@ def _execute_round(
         error_message = error_message or f"Pi exited with code {proc_rc}"
         marker_path = error_path
         marker_path.write_text(f"error: {error_message}\n", encoding="utf-8")
+    elif mutation_violation:
+        status = 'mutation_violation'
+        exit_code = 7
+        evidence_paths = files_changed or (tool_writes if not snapshots_complete else [])
+        error_message = f'{sandbox} mutation: HEAD changed={head_changed}; files: {", ".join(evidence_paths)}'
+        marker_path = error_path
+        marker_path.write_text(f'{status}: {error_message}\n', encoding='utf-8')
     else:
         status = "ok"
         exit_code = 0
@@ -2536,6 +3226,7 @@ def _execute_round(
     final_speed = progress.get_speed_summary(out_tok, duration_sec)
     progress.finalize_state(
         {
+            **metadata,
             "session_id": effective_session_id,
             "observed": {
                 "provider": parsed["observed_provider"],
@@ -2562,6 +3253,7 @@ def _execute_round(
     )
 
     round_record = {
+        **metadata,
         "round": round_num,
         "conversation_id": conversation_id,
         "command": command,
@@ -2629,6 +3321,7 @@ def _execute_round(
             "updated_at": finished_at,
             "rounds": [round_record],
         }
+    new_state.update(metadata)
     new_state["conversation_id"] = conversation_id
     _atomic_write_json(slug_session_file, new_state)
     _atomic_write_json(active_session_file, new_state)
@@ -2638,6 +3331,7 @@ def _execute_round(
         last_preview += "..."
 
     summary = {
+        **metadata,
         "ok": exit_code == 0,
         "status": status,
         "conversation_id": conversation_id,
@@ -2718,18 +3412,22 @@ def cmd_models(args: argparse.Namespace) -> int:
 
 def cmd_parse(args: argparse.Namespace) -> int:
     models, _source, _note = fetch_available_models(refresh=bool(args.refresh_models))
-    if not models:
-        emit_json(
-            {
-                "ok": False,
-                "error": "No available models discovered from `pi --list-models` or models.json.",
-                "valid_efforts": list(VALID_EFFORTS),
-            }
-        )
-        return 2
     payload, rc = parse_raw_args(args.raw, models, getattr(args, "repo", None))
     emit_json(payload)
     return rc
+
+
+def _apply_budget(args, budget):
+    for k, default in dict(timeout=DEFAULT_TIMEOUT, idle_timeout=DEFAULT_IDLE_TIMEOUT,
+                           max_turns=DEFAULT_MAX_TURNS, max_cost=DEFAULT_MAX_COST).items():
+        if getattr(args, k) is None:
+            setattr(args, k, budget.get(k, default))
+    validate_budget({k: getattr(args, k) for k in ('timeout', 'idle_timeout', 'max_turns', 'max_cost')})
+
+
+def _reject(message, status='error'):
+    emit_json(dict(ok=False, status=status, exit_code=2, error=str(message)))
+    return 2
 
 
 def cmd_start(args: argparse.Namespace) -> int:
@@ -2748,30 +3446,41 @@ def cmd_start(args: argparse.Namespace) -> int:
         emit_json({"ok": False, "status": "error", "exit_code": 2, "error": f"Brief file not found: {brief_file}"})
         return 2
 
-    if args.timeout <= 0:
-        emit_json({"ok": False, "status": "error", "exit_code": 2, "error": "--timeout must be > 0"})
-        return 2
-    if args.idle_timeout < 0:
-        emit_json({"ok": False, "status": "error", "exit_code": 2, "error": "--idle-timeout must be >= 0"})
-        return 2
-    if args.max_turns < 0:
-        emit_json({"ok": False, "status": "error", "exit_code": 2, "error": "--max-turns must be >= 0"})
-        return 2
-    if args.max_cost < 0:
-        emit_json({"ok": False, "status": "error", "exit_code": 2, "error": "--max-cost must be >= 0"})
-        return 2
-
+    catalog, _source, _note = fetch_available_models(refresh=bool(args.refresh_models))
+    agent = None
+    pipeline = dict(id=args.pipeline_id, stage=args.stage) if args.pipeline_id or args.stage else None
+    if args.agent is not None:
+        matched = resolve_agent_execution(
+            args.agent, load_plugin_config(), catalog, repo, override_provider=args.provider,
+            override_model=args.model, override_effort=args.effort,
+            resolve_default_fn=resolve_default_model_and_effort_detailed)
+        if not matched['ok']:
+            emit_json(dict(matched, status='error', exit_code=2))
+            return 2
+        if args.sandbox is not None and SANDBOX_RANK[args.sandbox] > SANDBOX_RANK[matched['sandbox']]:
+            return _reject(f"Agent {args.agent} permits at most {matched['sandbox']}, not {args.sandbox}",
+                           'permission_conflict')
+        args.sandbox = args.sandbox or matched['sandbox']
+        if args.no_mcp is None:
+            args.no_mcp = matched['no_mcp']
+        agent = {k: matched[k] for k in ('id', 'name', 'color', 'builtin', 'budget', 'model_source', 'effort_source')}
+        agent.update(sandbox=args.sandbox, forbid_mutations=args.sandbox != 'workspace-write',
+                     routing_mode=args.routing_mode or ('pipeline' if pipeline else 'explicit'),
+                     routing_reason=args.routing_reason, instructions_file=None, instructions_sha256=None)
+        final_effort, err = matched['effort'], None
+    else:
+        args.sandbox = args.sandbox or 'workspace-write'
+        matched, final_effort, err = _resolve_model_args(args.provider, args.model, args.effort, catalog, repo)
+    stage_limit = {'plan': 'read-only', 'review': 'audit'}.get(args.stage)
+    if stage_limit and SANDBOX_RANK[args.sandbox] > SANDBOX_RANK[stage_limit]:
+        return _reject(f"Stage {args.stage} permits at most {stage_limit}, not {args.sandbox}", 'permission_conflict')
+    try:
+        _apply_budget(args, agent['budget'] if agent else {})
+    except ValueError as exc:
+        return _reject(exc)
     tools_arg, tools_err = _resolve_tools_arg(args.sandbox, args.tools)
     if tools_err:
-        emit_json({"ok": False, "status": "error", "exit_code": 2, "error": tools_err})
-        return 2
-
-    catalog, _source, _note = fetch_available_models(refresh=bool(args.refresh_models))
-    if not catalog:
-        emit_json({"ok": False, "status": "error", "exit_code": 2, "error": "No available models found"})
-        return 2
-
-    matched, final_effort, err = _resolve_model_args(args.provider, args.model, args.effort, catalog, repo)
+        return _reject(tools_err)
     if err is not None or matched is None or final_effort is None:
         out = dict(err or {"ok": False, "error": "Invalid model/effort"})
         out.setdefault("status", "error")
@@ -2785,7 +3494,8 @@ def cmd_start(args: argparse.Namespace) -> int:
     slug = infer_slug_from_brief(brief_file, args.slug)
 
     return _execute_round(
-        command="start",
+        command="start", agent=agent, pipeline=pipeline,
+        instructions=matched['developer_instructions'] if agent else None,
         repo=repo,
         brief_file=brief_file,
         slug=slug,
@@ -2846,23 +3556,6 @@ def cmd_resume(args: argparse.Namespace) -> int:
         emit_json({"ok": False, "status": "error", "exit_code": 2, "error": f"Brief file not found: {brief_file}"})
         return 2
 
-    if args.session_id and args.last:
-        emit_json({"ok": False, "status": "error", "exit_code": 2, "error": "--session-id and --last are mutually exclusive"})
-        return 2
-
-    if args.timeout <= 0:
-        emit_json({"ok": False, "status": "error", "exit_code": 2, "error": "--timeout must be > 0"})
-        return 2
-    if args.idle_timeout < 0:
-        emit_json({"ok": False, "status": "error", "exit_code": 2, "error": "--idle-timeout must be >= 0"})
-        return 2
-    if args.max_turns < 0:
-        emit_json({"ok": False, "status": "error", "exit_code": 2, "error": "--max-turns must be >= 0"})
-        return 2
-    if args.max_cost < 0:
-        emit_json({"ok": False, "status": "error", "exit_code": 2, "error": "--max-cost must be >= 0"})
-        return 2
-
     session_file, resolved_slug = _locate_resume_session_file(repo, brief_file, args.slug)
     if session_file is None:
         hint = f"slug '{resolved_slug}'" if resolved_slug else str(_active_session_file_path(repo))
@@ -2882,6 +3575,38 @@ def cmd_resume(args: argparse.Namespace) -> int:
         emit_json({"ok": False, "status": "error", "exit_code": 2, "error": f"Failed to read session file: {exc}"})
         return 2
 
+    locked_session = state.get('session_id')
+    role_bound = bool(state.get('agent') or state.get('pipeline'))
+    if args.last and (role_bound or locked_session):
+        return _reject('Cannot switch the locked session on resume', 'lock_conflict')
+    if role_bound and (not isinstance(locked_session, str) or not locked_session.strip()):
+        return _reject('Bound task has no trusted session ID; run start to create a new session', 'lock_conflict')
+    if locked_session and args.session_id is not None and args.session_id != locked_session:
+        return _reject('Cannot switch the locked session on resume', 'lock_conflict')
+    if args.session_id and args.last:
+        return _reject('--session-id and --last are mutually exclusive')
+    if (state.get('conversation_id') and args.conversation_id is not None
+            and args.conversation_id.strip() != state['conversation_id']):
+        return _reject('Cannot switch the locked conversation on resume', 'lock_conflict')
+    if args.session_dir is not None:
+        saved_dir = state.get('session_dir')
+        locked_dir = Path(saved_dir).expanduser().resolve() if saved_dir else None
+        if Path(args.session_dir).expanduser().resolve() != locked_dir:
+            return _reject('Cannot switch the locked session directory on resume', 'lock_conflict')
+    agent = state.get('agent') or {}
+    pipeline = state.get('pipeline') or {}
+    for field, supplied, locked in (
+        ('agent', args.agent, agent.get('id')), ('sandbox', args.sandbox, state.get('sandbox')),
+        ('routing-mode', args.routing_mode, agent.get('routing_mode')),
+        ('routing-reason', args.routing_reason, agent.get('routing_reason')),
+        ('pipeline-id', args.pipeline_id, pipeline.get('id')), ('stage', args.stage, pipeline.get('stage')),
+    ):
+        if supplied is not None and supplied != locked and not (field == 'sandbox' and locked is None):
+            return _reject(f'Cannot change {field} on resume: locked {locked}', 'lock_conflict')
+    try:
+        _apply_budget(args, agent.get('budget', {}))
+    except ValueError as exc:
+        return _reject(exc)
     locked_provider = str(state.get("provider") or "")
     locked_model = str(state.get("model") or "")
     locked_effort = str(state.get("effort") or "")
@@ -2984,10 +3709,24 @@ def cmd_resume(args: argparse.Namespace) -> int:
     else:
         session_dir = None
 
-    slug = str(resolved_slug or state.get("slug") or infer_slug_from_brief(brief_file, args.slug))
+    slug = infer_slug_from_brief(brief_file, resolved_slug or state.get('slug') or args.slug)
 
+    if agent.get('instructions_file') or agent.get('instructions_sha256'):
+        stored_path = agent.get('instructions_file')
+        digest = agent.get('instructions_sha256')
+        if not isinstance(stored_path, str) or not isinstance(digest, str) or not re.fullmatch('[0-9a-f]{64}', digest):
+            return _reject('Invalid instructions snapshot metadata', 'lock_conflict')
+        session_path = _slug_session_file_path(repo, slug)
+        snapshot = Path(stored_path)
+        allowed = {session_path.with_suffix(suffix) for suffix in ('.instructions.md', f'.instructions.{digest[:12]}.md')}
+        try:
+            if (snapshot not in allowed or snapshot.resolve() != snapshot
+                    or hashlib.sha256(snapshot.read_bytes()).hexdigest() != digest):
+                return _reject('Instructions snapshot mismatch', 'lock_conflict')
+        except OSError as exc:
+            return _reject(exc, 'lock_conflict')
     return _execute_round(
-        command="resume",
+        command="resume", agent=agent or None, pipeline=pipeline or None, resume_source=session_file,
         repo=repo,
         brief_file=brief_file,
         slug=slug,
@@ -3237,6 +3976,119 @@ def cmd_clean(args: argparse.Namespace) -> int:
     return 0
 
 
+def _add_agents_parser(sub):
+    actions = sub.add_parser('agents').add_subparsers(dest='action', required=True)
+    for action in ('list', 'show', 'add', 'edit', 'enable', 'disable', 'delete', 'duplicate', 'reset'):
+        p = actions.add_parser(action)
+        p.set_defaults(func=cmd_agents)
+        p.add_argument('--json', action='store_true')
+        p.add_argument('--repo')
+        if action == 'list':
+            p.add_argument('--enabled', action='store_true')
+            p.add_argument('--compact', action='store_true')
+        elif action == 'reset':
+            p.add_argument('key', nargs='?')
+            p.add_argument('--all', action='store_true')
+            p.add_argument('--restore-builtins', action='store_true')
+        elif action != 'add':
+            p.add_argument('key')
+        if action in ('add', 'duplicate'):
+            p.add_argument('--id', required=True)
+        if action in ('add', 'duplicate', 'edit'):
+            p.add_argument('--name', required=action == 'add')
+        if action == 'edit':
+            p.add_argument('--expected-updated-at', default=_UNSPECIFIED,
+                           type=lambda value: None if value == 'null' else value,
+                           help='Require the previous revision (use null for a never-edited builtin).')
+        if action in ('add', 'edit'):
+            model = p.add_mutually_exclusive_group()
+            model.add_argument('--model')
+            model.add_argument('--inherit-model', action='store_true')
+            p.add_argument('--provider')
+            for name in ('effort', 'sandbox', 'description', 'color'):
+                p.add_argument('--' + name)
+            prompt = p.add_mutually_exclusive_group()
+            prompt.add_argument('--instructions', dest='developer_instructions')
+            prompt.add_argument('--instructions-file', type=Path)
+            enabled = p.add_mutually_exclusive_group()
+            enabled.add_argument('--enable', dest='enabled', action='store_true')
+            enabled.add_argument('--disable', '--disabled', dest='enabled', action='store_false')
+            auto = p.add_mutually_exclusive_group()
+            auto.add_argument('--auto-select', dest='auto_select', action='store_true')
+            auto.add_argument('--no-auto-select', dest='auto_select', action='store_false')
+            p.add_argument('--no-mcp', action='store_true')
+            p.add_argument('--with-mcp', dest='no_mcp', action='store_false')
+            p.set_defaults(enabled=None, auto_select=None, no_mcp=None)
+            for name in ('timeout', 'idle-timeout', 'max-turns', 'max-cost', 'order'):
+                p.add_argument('--' + name, type=int if name in ('max-turns', 'order') else float)
+
+
+def _agent_patch(args, catalog):
+    fields = ('id', 'name', 'description', 'developer_instructions', 'effort', 'sandbox', 'color',
+              'order', 'enabled', 'auto_select', 'no_mcp')
+    patch = {k: vars(args)[k] for k in fields if vars(args).get(k) is not None}
+    budget = {k: vars(args)[k] for k in ('timeout', 'idle_timeout', 'max_turns', 'max_cost')
+              if vars(args)[k] is not None}
+    if budget:
+        patch['budget'] = budget
+    if args.instructions_file:
+        if native_path(args.instructions_file):
+            raise ValueError('Cannot import native Pi configuration')
+        patch['developer_instructions'] = args.instructions_file.read_text(encoding='utf-8')
+    if args.model is not None:
+        model = args.model
+        if ':' in model:
+            model, suffix = model.rsplit(':', 1)
+            if 'effort' in patch and resolve_effort(patch['effort']) != resolve_effort(suffix):
+                raise ValueError('Conflicting thinking efforts')
+            patch.setdefault('effort', suffix)
+        status, entry = match_model_in_catalog(model, catalog, args.provider)
+        if status != 'matched':
+            raise ValueError('Unknown or ambiguous model')
+        patch.update(model_mode='pinned', provider=entry['provider'], model=entry['model'])
+    elif args.provider:
+        raise ValueError('--provider requires --model')
+    elif args.inherit_model:
+        patch.update(model_mode='inherit', provider=None, model=None)
+    return patch
+
+
+def cmd_agents(args):
+    action = args.action
+    catalog = fetch_available_models()[0]
+    if action in ('list', 'show'):
+        config = load_plugin_config()
+        rows = list_agents(config, catalog, args.repo, include_disabled=not getattr(args, 'enabled', False),
+                                       compact=getattr(args, 'compact', False),
+                                       resolve_default_fn=resolve_default_model_and_effort_detailed)
+        if action == 'show':
+            row = next((a for a in rows if a['id'] == args.key), None)
+            if not row:
+                return _reject('Unknown agent')
+            result = dict(ok=True, agent=row)
+        else:
+            result = dict(ok=True, agents=rows, deleted_builtins=deleted_builtins(config))
+        result.update({k: config[k] for k in ('config_corrupted', 'config_warning') if k in config})
+    elif action in ('add', 'edit'):
+        try:
+            patch = _agent_patch(args, catalog)
+        except (OSError, ValueError) as exc:
+            return _reject(exc)
+        result = (create_agent(patch, catalog) if action == 'add'
+                  else update_agent(args.key, patch, catalog, expected_updated_at=args.expected_updated_at))
+    elif action in ('enable', 'disable'):
+        result = toggle_agent(args.key, action == 'enable', catalog)
+    elif action == 'duplicate':
+        result = duplicate_agent(args.key, args.id, args.name, catalog)
+    elif action == 'delete':
+        result = delete_agent(args.key, catalog)
+    else:
+        result = reset_agent(args.key, reset_all=args.all, restore_builtins=args.restore_builtins,
+                                         catalog=catalog)
+    emit_json(result)
+    return 0 if result['ok'] else 2
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="pi_exec.py",
@@ -3285,8 +4137,8 @@ def build_parser() -> argparse.ArgumentParser:
     p_start.add_argument("--effort", default=None, help="Thinking effort level (default: PI_EXEC_DEFAULT_EFFORT, 'low' for thinking models, else 'off').")
     p_start.add_argument(
         "--sandbox",
-        choices=("workspace-write", "read-only"),
-        default="workspace-write",
+        choices=SANDBOXES,
+        default=None,
         help="Execution tool surface (default: workspace-write).",
     )
     p_start.add_argument("--tools", default=None, help="Explicit comma-separated tool list.")
@@ -3314,7 +4166,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_resume.add_argument("--provider", default=None, help="Must match locked provider if specified.")
     p_resume.add_argument("--model", default=None, help="Must match locked model if specified.")
     p_resume.add_argument("--effort", default=None, help="Must match locked effort if specified.")
-    p_resume.add_argument("--sandbox", choices=("workspace-write", "read-only"), default=None, help="Tool surface (defaults to saved sandbox).")
+    p_resume.add_argument("--sandbox", choices=SANDBOXES, default=None, help="Tool surface (defaults to saved sandbox).")
     p_resume.add_argument("--tools", default=None, help="Explicit tool allowlist.")
     p_resume.add_argument("--approve", dest="approve", action="store_true", default=None, help="Trust project-local .pi resources.")
     p_resume.add_argument("--no-approve", dest="approve", action="store_false", help="Ignore project-local .pi resources.")
@@ -3327,6 +4179,14 @@ def build_parser() -> argparse.ArgumentParser:
     p_resume.add_argument("--max-cost", type=float, default=DEFAULT_MAX_COST, help="Max USD cost per round before circuit breaker; 0 disables (default: 0).")
     p_resume.add_argument("--quiet", action="store_true", help="Suppress live progress lines on stderr (still writes .progress.log).")
     p_resume.set_defaults(func=cmd_resume)
+    p_start.add_argument('--with-mcp', dest='no_mcp', action='store_false')
+    for command in (p_start, p_resume):
+        command.set_defaults(timeout=None, idle_timeout=None, max_turns=None, max_cost=None, no_mcp=None)
+        command.add_argument('--agent')
+        command.add_argument('--routing-mode', choices=('auto', 'explicit', 'pipeline', 'direct'))
+        for flag in ('routing-reason', 'pipeline-id', 'stage'):
+            command.add_argument('--' + flag)
+    _add_agents_parser(sub)
 
     # tail
     p_tail = sub.add_parser("tail", help="Inspect or follow live Pi execution progress.")
