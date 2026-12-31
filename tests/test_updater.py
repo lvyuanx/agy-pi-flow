@@ -200,7 +200,7 @@ class UpdaterTests(unittest.TestCase):
             path.parent.mkdir(parents=True, exist_ok=True)
             path.write_text('old v1.8.0 installation')
         package = build_release.build_release(self.base / 'release')
-        self.assertEqual(package['version'], '1.8.0')
+        self.assertEqual(package['version'], updater.get_current_version(ROOT))
         archive = Path(package['archive'])
         # Replay the old updater's managed-file copy against the actual built ZIP.
         with zipfile.ZipFile(archive) as release:
