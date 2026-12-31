@@ -3,18 +3,21 @@ set -euo pipefail
 
 rebuild=false
 install_bin=true
+refresh_mcp=true
 
 for arg in "$@"; do
   case "$arg" in
     --rebuild) rebuild=true ;;
     --no-bin) install_bin=false ;;
+    --no-refresh) refresh_mcp=false ;;
     --help|-h)
       cat <<'EOF'
-Usage: ./install.sh [--rebuild] [--no-bin]
+Usage: ./install.sh [--rebuild] [--no-bin] [--no-refresh]
 
 Options:
-  --rebuild   Force rebuilding ui/dist/board.html via npm ci && npm run build
-  --no-bin    Skip symlinking the `pi-exec` CLI shortcut into ~/.local/bin
+  --rebuild     Force rebuilding ui/dist/board.html via npm ci && npm run build
+  --no-bin      Skip symlinking the `pi-exec` CLI shortcut into ~/.local/bin
+  --no-refresh  Skip calling Antigravity RefreshMcpServers after installing
 
 Environment variables:
   AGY_PI_FLOW_INSTALL_DIR  Override plugin install directory (default: ~/.gemini/config/plugins/agy-pi-flow)
@@ -49,6 +52,7 @@ files=(
   assets/logo.svg
   mcp_config.json
   server.py
+  board_core.py
   updater.py
   README.md
   LICENSE
@@ -73,7 +77,9 @@ target_dir="$(cd "$target_dir" && pwd -P)"
 if [ "$source_dir" != "$target_dir" ]; then
   for file in "${files[@]}"; do
     mkdir -p "$target_dir/$(dirname "$file")"
-    cp "$source_dir/$file" "$target_dir/$file"
+    tmp_dst="$target_dir/$file.updating.$$"
+    cp "$source_dir/$file" "$tmp_dst"
+    mv -f "$tmp_dst" "$target_dir/$file"
   done
 fi
 
@@ -85,8 +91,24 @@ if [ "$install_bin" = true ]; then
   printf 'Linked CLI shortcut: %s/pi-exec\n' "$bin_dir"
 fi
 
+refreshed_mcp=false
+if [ "$refresh_mcp" = true ] && [ -n "${ANTIGRAVITY_CSRF_TOKEN:-}" ] && command -v curl >/dev/null 2>&1; then
+  ls_addr="${ANTIGRAVITY_LS_ADDRESS:-localhost:5387}"
+  if curl -sf --max-time 5 \
+    -H "Content-Type: application/json" \
+    -H "x-codeium-csrf-token: ${ANTIGRAVITY_CSRF_TOKEN}" \
+    -d '{"serverName":"agy-pi-flow_board"}' \
+    "http://${ls_addr}/exa.language_server_pb.LanguageServerService/RefreshMcpServers" >/dev/null 2>&1; then
+    refreshed_mcp=true
+  fi
+fi
+
 printf 'Installed Agy Pi Flow plugin to %s\n' "$target_dir"
 printf 'Includes:\n'
 printf '  - /pi-exec workflow skill (%s/skills/pi-exec/SKILL.md)\n' "$target_dir"
-printf '  - Agy Pi Flow side-pane task board (%s/server.py)\n' "$target_dir"
-printf 'Reload Antigravity plugins (or restart Antigravity once) to use /pi-exec and Agy Pi Flow.\n'
+printf '  - Agy Pi Flow side-pane task board (%s/server.py + board_core.py)\n' "$target_dir"
+if [ "$refreshed_mcp" = true ]; then
+  printf 'Refreshed live MCP server (agy-pi-flow_board) — reopen the side panel if UI changed (no client restart needed).\n'
+else
+  printf 'Running board server hot-reloads automatically on next poll — reopen the side panel if UI changed (no client restart needed).\n'
+fi

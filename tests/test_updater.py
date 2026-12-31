@@ -292,6 +292,81 @@ class UpdaterTests(unittest.TestCase):
             for rel in updater.MANAGED_PLUGIN_FILES:
                 self.assertIn(prefix + rel, names)
 
+    def test_auto_update_settings_default_on_persistence_and_env_override(self):
+        self.assertTrue(updater.get_update_settings()["auto_update"])
+        updated = updater.set_update_settings(auto_update=False)
+        self.assertFalse(updated["auto_update"])
+        self.assertFalse(updater.get_update_settings()["auto_update"])
+        with mock.patch.dict(os.environ, {"AGY_PI_FLOW_AUTO_UPDATE": "1"}, clear=False):
+            self.assertTrue(updater.get_update_settings()["auto_update"])
+        with mock.patch.dict(os.environ, {"AGY_PI_FLOW_AUTO_UPDATE": "false"}, clear=False):
+            self.assertFalse(updater.get_update_settings()["auto_update"])
+
+    def test_running_version_panel_reload_and_ui_diff_flags(self):
+        plugin = make_fake_plugin(self.base / "plugin_diff", "1.3.0", marker="same")
+        same_ui = (plugin / "ui/dist/board.html").read_bytes()
+        same_mcp = (plugin / "mcp_config.json").read_bytes()
+        same_server = (plugin / "server.py").read_bytes()
+
+        # Build a v1.3.1 release where UI, mcp_config, and server.py are byte-identical
+        with tempfile.TemporaryDirectory() as td:
+            zpath = Path(td) / "agy-pi-flow-v1.3.1.zip"
+            prefix = "agy-pi-flow-v1.3.1"
+            with zipfile.ZipFile(zpath, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+                for rel in updater.MANAGED_PLUGIN_FILES:
+                    if rel == "plugin.json":
+                        data = json.dumps({"name": "agy-pi-flow", "version": "1.3.1"}).encode("utf-8")
+                    elif rel == "ui/dist/board.html":
+                        data = same_ui
+                    elif rel == "mcp_config.json":
+                        data = same_mcp
+                    elif rel == "server.py":
+                        data = same_server
+                    else:
+                        data = f"{rel}:1.3.1:backend_only\n".encode("utf-8")
+                    zf.writestr(f"{prefix}/{rel}", data)
+            zip_bytes = zpath.read_bytes()
+            sha = hashlib.sha256(zip_bytes).hexdigest()
+
+        def fetcher(url, **_kwargs):
+            if "api.github.com" in url:
+                return 200, json.dumps(
+                    {
+                        "tag_name": "v1.3.1",
+                        "assets": [
+                            {"name": "agy-pi-flow-v1.3.1.zip", "browser_download_url": "https://github.com/lvyuanx/agy-pi-flow/releases/download/v1.3.1/agy-pi-flow-v1.3.1.zip"},
+                            {"name": "agy-pi-flow-v1.3.1.zip.sha256", "browser_download_url": "https://github.com/lvyuanx/agy-pi-flow/releases/download/v1.3.1/agy-pi-flow-v1.3.1.zip.sha256"},
+                        ],
+                    }
+                ).encode("utf-8"), {}
+            if url.endswith(".sha256"):
+                return 200, f"{sha}  agy-pi-flow-v1.3.1.zip\n".encode("utf-8"), {}
+            return 200, zip_bytes, {}
+
+        res = updater.apply_update(plugin, target_version="1.3.1", fetcher=fetcher, running_version="1.3.0")
+        self.assertTrue(res["ok"], res)
+        self.assertFalse(res["ui_changed"])
+        self.assertFalse(res["mcp_config_changed"])
+        self.assertFalse(res["server_entrypoint_changed"])
+
+        # Disk is 1.3.1 while running_version is still 1.3.0 -> restart_required True
+        chk_lag = updater.check_for_updates(plugin, force=False, running_version="1.3.0", client_version="1.3.0")
+        self.assertTrue(chk_lag["auto_update"])
+        self.assertTrue(chk_lag["restart_required"])
+        self.assertEqual(chk_lag["installed_version"], "1.3.1")
+
+        # After hot-reload, running_version is 1.3.1 while open iframe is 1.3.0 -> panel_reload_required True, restart_required False
+        chk_hot = updater.check_for_updates(plugin, force=False, running_version="1.3.1", client_version="1.3.0")
+        self.assertFalse(chk_hot["restart_required"])
+        self.assertTrue(chk_hot["panel_reload_required"])
+        self.assertEqual(chk_hot["installed_version"], "1.3.1")
+
+        # After reopening panel (client_version 1.3.1) -> clean up-to-date state
+        chk_fresh = updater.check_for_updates(plugin, force=False, running_version="1.3.1", client_version="1.3.1")
+        self.assertFalse(chk_fresh["restart_required"])
+        self.assertFalse(chk_fresh["panel_reload_required"])
+        self.assertIsNone(chk_fresh["installed_version"])
+
 
 if __name__ == "__main__":
     unittest.main()

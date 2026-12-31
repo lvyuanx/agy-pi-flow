@@ -48,7 +48,7 @@
 - **柔和工作台卡片式对话流**：右对齐琉璃渐变简报气泡（支持展开全文与复制）、微抬升 Pi 回复卡片（运行态带青紫流光顶边）、内嵌带语义图标（思考 / 读 / 改 / 终端）与内联 `+N -M` Diff 统计的执行抽屉、带不可选行号与一键复制的折叠代码块，以及深色 Slate / 浅色 Light 双主题自适应。
 - **高密度遥测底栏与零 LLM Token 实时轮询**：底栏内置 13px 上下文占比 & 缓存命中率双微环、顶部上下文进度流光条、实时 `tok/s` 输出速率与语义着色 Token 统计；后端为纯 Python 标准库 stdio MCP Server，轮询工具全部声明 `visibility: ["app"]`，**看板刷新本身不消耗任何 LLM Token**。
 - **派发即自动弹出与多会话并发隔离**：`/pi-exec` 派发任务后自动调用 `open_pi_board` 精准绑定当前 `repo` / `slug` / `conversation_id`；支持同仓库与跨仓库多会话并发运行不串台，顶栏任务选择器可直接跨仓库切换正在运行或近期任务；回复下方附带改动文件胶囊，点击直接通过 `toggle-aux-pane` 在侧边栏打开源码。
-- **GitHub Release 自动检测与右下角悬浮一键更新**：启动时静默检查最新 GitHub Release 并每 30 分钟后台自动复查（30 分钟缓存 + API 限流自动回退 `releases.atom`），发现新版本在看板右下角弹出悬浮提示卡片，支持点击**一键更新**（严格域名白名单 + SHA256 校验 + 防 Zip Slip + 失败自动回滚，零 LLM Token 消耗）；底部版本号按钮也支持随时手动检查更新。
+- **GitHub Release 自动检测与免重启热升级**：启动时静默检查最新 GitHub Release 并每 30 分钟后台自动复查（30 分钟缓存 + API 限流自动回退 `releases.atom`），**默认开启自动升级**（可在更新卡片或右键底部版本号随时开关；严格域名白名单 + SHA256 校验 + 防 Zip Slip + 跨进程锁 + 失败自动回滚，零 LLM Token 消耗）。升级完成后服务端热重载立即生效，**无需重启 Antigravity 客户端**（仅当界面变动时重开侧边栏面板即可加载新 UI）。
 
 ---
 
@@ -128,8 +128,9 @@ assets/
 ├── logo.svg                                插件矢量图标（霓虹流光 π）
 └── screenshots/                            README 效果预览截图
 mcp_config.json                             stdio 启动 ${PLUGIN_ROOT}/server.py
-server.py                                   MCP App 服务端（结构化 JSONL 解析 + 缓存）
-updater.py                                  GitHub Release 版本检测与 SHA256 原子一键更新器
+server.py                                   MCP App 薄入口与热重载调度器（免重启原地重载核心模块）
+board_core.py                               MCP App 核心业务逻辑（结构化 JSONL 解析 + 缓存 + 工具实现）
+updater.py                                  GitHub Release 版本检测、自动升级设置与 SHA256 原子更新器
 install.sh                                  一键安装脚本（插件 + pi-exec 软链 + 可选重建）
 scripts/build_release.py                    打包 GitHub Release 产物（.zip + .zip.sha256）
 .github/workflows/release.yml               推送 v* tag 自动测试、构建并发布 GitHub Release
@@ -158,7 +159,7 @@ npm run build
 git tag v1.3.1
 git push origin v1.3.1
 ```
-已安装用户打开侧边栏看板后，会自动检测到新版本并可点击**一键更新**完成升级。
+已安装用户打开侧边栏看板后，会自动检测到新版本并在后台完成热升级（后端与 `/pi-exec` 立即生效，无需重启客户端；如前端 UI 有变更则提示重开面板加载新界面）。
 
 ## 验证与排错
 

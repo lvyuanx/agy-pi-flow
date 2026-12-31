@@ -41,7 +41,7 @@ jobs:
 
       - name: Run automated test suites
         run: |
-          python3 -m py_compile server.py updater.py scripts/build_release.py skills/pi-exec/scripts/pi_exec.py
+          python3 -m py_compile server.py board_core.py updater.py scripts/build_release.py skills/pi-exec/scripts/pi_exec.py
           python3 -m unittest discover -s tests -v
           node --test tests/test_ui.mjs
 

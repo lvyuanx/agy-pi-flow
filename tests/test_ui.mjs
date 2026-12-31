@@ -108,10 +108,10 @@ function harness() {
   let timer = 0;
   const context = vm.createContext({App, document, URL, console, Date, HTMLElement: Element, HTMLDetailsElement: Element, HTMLInputElement: Element, HTMLTextAreaElement: Element, Node: {ELEMENT_NODE: 1, TEXT_NODE: 3}, navigator: {clipboard: {writeText: async () => {}}},
     window: {getSelection: document.getSelection, requestAnimationFrame: fn => fn(), setTimeout(fn) {timers.set(++timer, fn); return timer;}, clearTimeout(id) {timers.delete(id);}}});
-  vm.runInContext(js + `\nglobalThis.api = {renderMarkdown, renderInlineMarkdown, highlightCodeLine, sanitizeHref, parseFileLinkTarget, encodeFileUri, renderStep, renderChat, renderChrome, renderRoundNav, wireProseInteractions, pollOnce, applySearchHighlights, openSearch, closeSearch, stepSearch, checkPluginUpdate, installPluginUpdate, renderUpdateBanner, init, applyPayload, app, el,
+  vm.runInContext(js + `\nglobalThis.api = {renderMarkdown, renderInlineMarkdown, highlightCodeLine, sanitizeHref, parseFileLinkTarget, encodeFileUri, renderStep, renderChat, renderChrome, renderRoundNav, wireProseInteractions, pollOnce, applySearchHighlights, openSearch, closeSearch, stepSearch, checkPluginUpdate, installPluginUpdate, toggleAutoUpdate, renderUpdateBanner, init, applyPayload, app, el,
     select(repo, slug, follow = false) {currentRepo = repo; currentSlug = slug; autoFollow = follow;},
     setSearch(q) {searchQuery = q; el.searchInput.value = q;},
-    state() {return {currentRepo, currentSlug, currentConversationId, autoFollow, initTimer, currentPayload, pollSeq, lastSuccessAt, searchOpen, searchQuery, searchHits, searchIndex, unreadTasks: [...unreadTasks], updateInfo};}};`, context);
+    state() {return {currentRepo, currentSlug, currentConversationId, autoFollow, initTimer, currentPayload, pollSeq, lastSuccessAt, searchOpen, searchQuery, searchHits, searchIndex, unreadTasks: [...unreadTasks], updateInfo, autoUpdateEnabled};}};`, context);
   return {api: context.api, context, requests, links, elements, timers};
 }
 const round = overrides => ({round: 1, status: 'ok', running: false, brief_title: 'Task', brief_summary: '', brief_full: '', model_display: 'PI', steps: [], messages_count: 0,
@@ -529,6 +529,93 @@ test('GitHub Release update banner displays available update, handles one-click 
   assert.match(api.el.updateBannerText.textContent, /已更新至 v1\.4\.0.*重启 Antigravity 生效/);
   const tpl = fs.readFileSync(new URL('../ui/src/template.html', import.meta.url), 'utf8');
   assert.match(tpl, /\.update-banner\s*\{[^}]*position:\s*fixed;[^}]*right:\s*14px;[^}]*bottom:\s*56px;/s);
+});
+
+test('Auto-update triggers live hot-reload seamlessly, distinguishes panel reload from client restart, and persists toggle', async () => {
+  const {api, requests} = harness();
+
+  // 1. Default auto_update=true automatically invokes install_plugin_update({auto: true})
+  const checkPromise = api.checkPluginUpdate(false);
+  assert.equal(requests.at(-1).args.name, 'check_plugin_update');
+  requests.at(-1).resolve({
+    structuredContent: {
+      ok: true,
+      current_version: '1.6.2',
+      latest_version: '1.6.3',
+      has_update: true,
+      auto_update: true,
+      release_url: 'https://github.com/lvyuanx/agy-pi-flow/releases/tag/v1.6.3',
+    },
+  });
+  await checkPromise;
+  assert.equal(requests.at(-1).args.name, 'install_plugin_update');
+  assert.equal(requests.at(-1).args.arguments.version, '1.6.3');
+  assert.equal(requests.at(-1).args.arguments.auto, true);
+
+  // 2. Backend-only hot-reload completes silently with no restart banner
+  requests.at(-1).resolve({
+    structuredContent: {
+      ok: true,
+      installed_version: '1.6.3',
+      current_version: '1.6.3',
+      hot_reloaded: true,
+      restart_required: false,
+      panel_reload_required: false,
+      reload_scope: 'none',
+      message: '已自动热升级至 v1.6.3，无需重启，已立即生效。',
+    },
+  });
+  await new Promise(r => setTimeout(r, 0));
+  assert.equal(api.el.versionBtn.textContent, 'v1.6.3');
+  assert.ok(!api.el.updateBanner.classList.contains('visible'));
+
+  // 3. UI-changed hot-reload shows green panel-reload card (no client restart)
+  const check2 = api.checkPluginUpdate(false);
+  requests.at(-1).resolve({
+    structuredContent: {
+      ok: true,
+      current_version: '1.6.3',
+      latest_version: '1.7.0',
+      has_update: true,
+      auto_update: true,
+      release_url: 'https://github.com/lvyuanx/agy-pi-flow/releases/tag/v1.7.0',
+    },
+  });
+  await check2;
+  assert.equal(requests.at(-1).args.name, 'install_plugin_update');
+  requests.at(-1).resolve({
+    structuredContent: {
+      ok: true,
+      installed_version: '1.7.0',
+      current_version: '1.7.0',
+      hot_reloaded: true,
+      restart_required: false,
+      panel_reload_required: true,
+      reload_scope: 'panel',
+    },
+  });
+  await new Promise(r => setTimeout(r, 0));
+  assert.ok(api.el.updateBanner.classList.contains('visible'));
+  assert.ok(api.el.updateBanner.classList.contains('done'));
+  assert.equal(api.el.updateBannerTitle.textContent, 'Agy Pi Flow 已热升级');
+  assert.match(api.el.updateBannerText.textContent, /重开此面板.*无需重启客户端/);
+
+  // 4. Toggling auto-update sends set_auto_update=false and updates chip label
+  const toggleP = api.toggleAutoUpdate();
+  assert.equal(requests.at(-1).args.name, 'check_plugin_update');
+  assert.equal(requests.at(-1).args.arguments.set_auto_update, false);
+  requests.at(-1).resolve({
+    structuredContent: {
+      ok: true,
+      current_version: '1.7.0',
+      latest_version: '1.7.0',
+      has_update: false,
+      auto_update: false,
+    },
+  });
+  await toggleP;
+  assert.equal(api.state().autoUpdateEnabled, false);
+  assert.equal(api.el.updateAutoToggleBtn.textContent, '自动升级: 关');
 });
 
 test('Scheme C footer renders 13px dual SVG rings for context and cache hit plus live/avg tok/s speed and glow bar', () => {

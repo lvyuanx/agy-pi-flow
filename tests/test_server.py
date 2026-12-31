@@ -626,6 +626,215 @@ class MCPStdioTests(unittest.TestCase):
         self.assertEqual(resource["text"], (ROOT / "ui/dist/board.html").read_text(encoding="utf-8"))
         self.assertIn("<!doctype html", resource["text"].lower())
         self.assertNotIn("UI not built", resource["text"])
+        self.assertTrue(replies[0]["result"]["capabilities"]["tools"]["listChanged"])
+        self.assertTrue(replies[0]["result"]["capabilities"]["resources"]["listChanged"])
+
+    def _make_isolated_plugin(self, dest: Path, version: str, html: str) -> Path:
+        import shutil
+        import updater as updater_mod
+
+        dest.mkdir(parents=True, exist_ok=True)
+        for rel in updater_mod.MANAGED_PLUGIN_FILES:
+            dst = dest / rel
+            dst.parent.mkdir(parents=True, exist_ok=True)
+            if rel == "plugin.json":
+                dst.write_text(
+                    json.dumps(
+                        {
+                            "name": "agy-pi-flow",
+                            "displayName": "Agy Pi Flow",
+                            "version": version,
+                            "repository": "https://github.com/lvyuanx/agy-pi-flow",
+                        }
+                    ),
+                    encoding="utf-8",
+                )
+            elif rel == "ui/dist/board.html":
+                dst.write_text(html, encoding="utf-8")
+            elif (ROOT / rel).is_file():
+                shutil.copy2(ROOT / rel, dst)
+            else:
+                dst.write_text(f"{rel}:{version}\n", encoding="utf-8")
+        return dest
+
+    def _send_rpc(self, proc: subprocess.Popen, req: dict) -> tuple[dict, list[dict]]:
+        assert proc.stdin is not None and proc.stdout is not None
+        proc.stdin.write(json.dumps(req) + "\n")
+        proc.stdin.flush()
+        notifications: list[dict] = []
+        while True:
+            line = proc.stdout.readline()
+            self.assertTrue(line, "server closed stdout unexpectedly")
+            msg = json.loads(line)
+            if "id" in msg and msg["id"] == req["id"]:
+                return msg, notifications
+            notifications.append(msg)
+
+    def test_live_hot_reload_and_in_place_install_without_process_restart(self):
+        import hashlib
+        import http.server
+        import threading
+        import zipfile
+        import updater as updater_mod
+
+        with tempfile.TemporaryDirectory() as td:
+            base = Path(td)
+            plugin = self._make_isolated_plugin(base / "plugin", "1.0.0", "<!doctype html><html>v1.0.0</html>")
+            cache_home = base / "cache"
+            bin_dir = base / "bin"
+
+            def build_zip(ver: str, html: str) -> tuple[bytes, str]:
+                zpath = base / f"agy-pi-flow-v{ver}.zip"
+                prefix = f"agy-pi-flow-v{ver}"
+                with zipfile.ZipFile(zpath, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+                    for rel in updater_mod.MANAGED_PLUGIN_FILES:
+                        if rel == "plugin.json":
+                            data = json.dumps(
+                                {
+                                    "name": "agy-pi-flow",
+                                    "displayName": "Agy Pi Flow",
+                                    "version": ver,
+                                    "repository": "https://github.com/lvyuanx/agy-pi-flow",
+                                }
+                            ).encode("utf-8")
+                        elif rel == "ui/dist/board.html":
+                            data = html.encode("utf-8")
+                        else:
+                            data = (plugin / rel).read_bytes()
+                        zf.writestr(f"{prefix}/{rel}", data)
+                raw = zpath.read_bytes()
+                return raw, hashlib.sha256(raw).hexdigest()
+
+            z110, sha110 = build_zip("1.1.0", "<!doctype html><html>v1.0.0</html>")  # UI unchanged
+            z120, sha120 = build_zip("1.2.0", "<!doctype html><html>v1.2.0-new-ui</html>")  # UI changed
+            state = {"release": "1.1.0"}
+
+            class Handler(http.server.BaseHTTPRequestHandler):
+                def log_message(self, _fmt, *_args):
+                    return
+
+                def do_GET(self):
+                    ver = state["release"]
+                    port = self.server.server_port
+                    if self.path == "/latest":
+                        payload = json.dumps(
+                            {
+                                "tag_name": f"v{ver}",
+                                "html_url": f"https://github.com/lvyuanx/agy-pi-flow/releases/tag/v{ver}",
+                                "assets": [
+                                    {
+                                        "name": f"agy-pi-flow-v{ver}.zip",
+                                        "browser_download_url": f"http://127.0.0.1:{port}/dl/v{ver}.zip",
+                                    },
+                                    {
+                                        "name": f"agy-pi-flow-v{ver}.zip.sha256",
+                                        "browser_download_url": f"http://127.0.0.1:{port}/dl/v{ver}.zip.sha256",
+                                    },
+                                ],
+                            }
+                        ).encode("utf-8")
+                        self.send_response(200)
+                        self.end_headers()
+                        self.wfile.write(payload)
+                    elif self.path == "/dl/v1.1.0.zip":
+                        self.send_response(200)
+                        self.end_headers()
+                        self.wfile.write(z110)
+                    elif self.path == "/dl/v1.1.0.zip.sha256":
+                        self.send_response(200)
+                        self.end_headers()
+                        self.wfile.write(f"{sha110}  agy-pi-flow-v1.1.0.zip\n".encode("utf-8"))
+                    elif self.path == "/dl/v1.2.0.zip":
+                        self.send_response(200)
+                        self.end_headers()
+                        self.wfile.write(z120)
+                    elif self.path == "/dl/v1.2.0.zip.sha256":
+                        self.send_response(200)
+                        self.end_headers()
+                        self.wfile.write(f"{sha120}  agy-pi-flow-v1.2.0.zip\n".encode("utf-8"))
+                    else:
+                        self.send_response(404)
+                        self.end_headers()
+
+            httpd = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+            port = httpd.server_port
+            th = threading.Thread(target=httpd.serve_forever, daemon=True)
+            th.start()
+            self.addCleanup(httpd.shutdown)
+            self.addCleanup(httpd.server_close)
+
+            env = {
+                **{k: v for k, v in os.environ.items() if k not in ("AGY_PI_FLOW_HTML", "PI_EXEC_MONITOR_HTML")},
+                "XDG_CACHE_HOME": str(cache_home),
+                "PI_EXEC_BIN_DIR": str(bin_dir),
+                "AGY_PI_FLOW_ALLOW_LOCALHOST_UPDATE": "1",
+                "AGY_PI_FLOW_RELEASE_API_URL": f"http://127.0.0.1:{port}/latest",
+            }
+            proc = subprocess.Popen(
+                [sys.executable, str(plugin / "server.py")],
+                stdin=subprocess.PIPE,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+                cwd=plugin,
+                env=env,
+            )
+            self.addCleanup(lambda: (proc.terminate(), proc.wait(timeout=5)) if proc.poll() is None else None)
+
+            # 1. Initialize at v1.0.0
+            r_init, _ = self._send_rpc(proc, {"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}})
+            self.assertEqual(r_init["result"]["serverInfo"]["version"], "1.0.0")
+
+            # 2. Check update -> sees v1.1.0 with auto_update=True by default
+            r_chk, _ = self._send_rpc(
+                proc,
+                {"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": {"name": "check_plugin_update", "arguments": {"force": True, "client_version": "1.0.0"}}},
+            )
+            sc = r_chk["result"]["structuredContent"]
+            self.assertTrue(sc["ok"] and sc["has_update"] and sc["auto_update"])
+            self.assertEqual(sc["latest_version"], "1.1.0")
+
+            # 3. Install v1.1.0 (UI unchanged) -> hot-reloads in-place, zero restart, zero panel reload!
+            r_ins1, _ = self._send_rpc(
+                proc,
+                {"jsonrpc": "2.0", "id": 3, "method": "tools/call", "params": {"name": "install_plugin_update", "arguments": {"version": "1.1.0", "auto": True}}},
+            )
+            sc1 = r_ins1["result"]["structuredContent"]
+            self.assertTrue(sc1["ok"] and sc1["hot_reloaded"])
+            self.assertFalse(sc1["restart_required"])
+            self.assertFalse(sc1["panel_reload_required"])
+            self.assertEqual(sc1["reload_scope"], "none")
+            self.assertEqual(sc1["current_version"], "1.1.0")
+
+            # 4. Install v1.2.0 (UI changed) -> hot-reloads in-place, no client restart, panel_reload_required=True!
+            state["release"] = "1.2.0"
+            r_ins2, _ = self._send_rpc(
+                proc,
+                {"jsonrpc": "2.0", "id": 4, "method": "tools/call", "params": {"name": "install_plugin_update", "arguments": {"version": "1.2.0", "auto": True}}},
+            )
+            sc2 = r_ins2["result"]["structuredContent"]
+            self.assertTrue(sc2["ok"] and sc2["hot_reloaded"])
+            self.assertFalse(sc2["restart_required"])
+            self.assertTrue(sc2["panel_reload_required"])
+            self.assertEqual(sc2["reload_scope"], "panel")
+            self.assertEqual(sc2["current_version"], "1.2.0")
+
+            # 5. resources/read immediately serves new v1.2.0 HTML from the SAME running process
+            r_res, notes = self._send_rpc(
+                proc,
+                {"jsonrpc": "2.0", "id": 5, "method": "resources/read", "params": {"uri": server.APP_URI}},
+            )
+            self.assertIn("v1.2.0-new-ui", r_res["result"]["contents"][0]["text"])
+            self.assertTrue(any(n.get("method") == "notifications/resources/updated" for n in notes))
+
+            # 6. Crash isolation: corrupt board_core.py syntax -> server survives and still answers ping
+            (plugin / "board_core.py").write_text("def broken(:\n", encoding="utf-8")
+            r_ping, _ = self._send_rpc(proc, {"jsonrpc": "2.0", "id": 6, "method": "ping"})
+            self.assertEqual(r_ping["result"], {})
+
+            proc.stdin.close()
+            proc.wait(timeout=5)
+            self.assertEqual(proc.returncode, 0)
 
 
 if __name__ == "__main__":

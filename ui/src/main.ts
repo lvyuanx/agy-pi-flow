@@ -146,14 +146,20 @@ interface MonitorPayload {
   };
 }
 
+declare const __APP_VERSION__: string | undefined;
+const APP_VERSION: string = typeof __APP_VERSION__ === 'string' ? __APP_VERSION__ : '1.6.2';
+
 interface UpdateCheckResult {
   ok: boolean;
   cached?: boolean;
   no_releases?: boolean;
   current_version?: string;
+  disk_version?: string;
   latest_version?: string | null;
   has_update?: boolean;
+  auto_update?: boolean;
   restart_required?: boolean;
+  panel_reload_required?: boolean;
   installed_version?: string | null;
   is_git_checkout?: boolean;
   release_url?: string;
@@ -165,16 +171,21 @@ interface UpdateInstallResult {
   ok: boolean;
   already_latest?: boolean;
   previous_version?: string;
+  current_version?: string;
   installed_version?: string;
   sha256_verified?: boolean;
   restart_required?: boolean;
+  panel_reload_required?: boolean;
+  hot_reloaded?: boolean;
+  reload_scope?: 'none' | 'panel' | 'mcp_server';
+  auto?: boolean;
   rolled_back?: boolean;
   release_url?: string;
   message?: string;
   error?: string;
 }
 
-const app = new App({name: 'agy-pi-flow', version: '1.6.2'}, {});
+const app = new App({name: 'agy-pi-flow', version: APP_VERSION}, {});
 
 const el = {
   taskPill: document.getElementById('taskPill')!,
@@ -191,6 +202,7 @@ const el = {
   updateBannerTitle: document.getElementById('updateBannerTitle')!,
   updateBannerVersion: document.getElementById('updateBannerVersion')!,
   updateBannerText: document.getElementById('updateBannerText')!,
+  updateAutoToggleBtn: document.getElementById('updateAutoToggleBtn') as HTMLButtonElement,
   updateNotesBtn: document.getElementById('updateNotesBtn') as HTMLButtonElement,
   updateApplyBtn: document.getElementById('updateApplyBtn') as HTMLButtonElement,
   updateDismissBtn: document.getElementById('updateDismissBtn') as HTMLButtonElement,
@@ -251,6 +263,10 @@ let searchIndex = -1;
 const CODE_COLLAPSE_THRESHOLD = 24;
 let updateInfo: UpdateCheckResult | null = null;
 let updateInstalling = false;
+let autoInstallingActive = false;
+let autoUpdateEnabled = true;
+let autoUpdateToggling = false;
+let autoUpdateAttemptedVersion: string | null = null;
 let dismissedUpdateVersion: string | null = null;
 let updateErrorText: string | null = null;
 let updateCheckTimer: number | null = null;
@@ -2044,9 +2060,29 @@ el.scrollBottomBtn.addEventListener('click', () => {
 
 function renderUpdateBanner(): void {
   const info = updateInfo;
-  const curVer = info?.current_version || '1.6.2';
-  el.versionBtn.textContent = info?.has_update ? `v${curVer} ↑` : `v${curVer}`;
-  el.versionBtn.classList.toggle('has-update', Boolean(info?.has_update));
+  const curVer = info?.current_version || APP_VERSION;
+  const targetVer = info?.installed_version || info?.latest_version || '';
+
+  if (updateInstalling) {
+    el.versionBtn.textContent = `v${curVer} ↻`;
+    el.versionBtn.title = targetVer ? `正在自动升级至 v${targetVer}…` : '正在升级…';
+  } else if (info?.has_update) {
+    el.versionBtn.textContent = `v${curVer} ↑`;
+    el.versionBtn.title = `发现新版本 v${info.latest_version} · 点击更新 · 右键切换自动升级（当前：${autoUpdateEnabled ? '开' : '关'}）`;
+  } else if (info?.panel_reload_required && info.installed_version) {
+    el.versionBtn.textContent = `v${info.installed_version} ✦`;
+    el.versionBtn.title = `已热升级至 v${info.installed_version}，重开此面板加载新界面 · 右键切换自动升级（当前：${autoUpdateEnabled ? '开' : '关'}）`;
+  } else {
+    el.versionBtn.textContent = `v${curVer}`;
+    el.versionBtn.title = `点击检查 GitHub Release 更新 · 右键切换自动升级（当前：${autoUpdateEnabled ? '开' : '关'}）`;
+  }
+  el.versionBtn.classList.toggle('has-update', Boolean(info?.has_update || info?.panel_reload_required));
+  el.versionBtn.classList.toggle('updating', updateInstalling);
+
+  el.updateAutoToggleBtn.textContent = autoUpdateEnabled ? '自动升级: 开' : '自动升级: 关';
+  el.updateAutoToggleBtn.classList.toggle('on', autoUpdateEnabled);
+  el.updateAutoToggleBtn.setAttribute('aria-pressed', autoUpdateEnabled ? 'true' : 'false');
+  el.updateAutoToggleBtn.disabled = autoUpdateToggling || updateInstalling;
 
   el.updateBanner.className = 'update-banner';
   el.updateBannerTitle.textContent = '发现 Agy Pi Flow 新版本';
@@ -2059,9 +2095,9 @@ function renderUpdateBanner(): void {
 
   if (!info) return;
 
-  const targetVer = info.installed_version || info.latest_version || '';
   if (targetVer) {
-    el.updateBannerVersion.textContent = `v${curVer} → v${targetVer}`;
+    const fromVer = info.panel_reload_required ? APP_VERSION : curVer;
+    el.updateBannerVersion.textContent = fromVer && fromVer !== targetVer ? `v${fromVer} → v${targetVer}` : `v${targetVer}`;
     el.updateBannerVersion.style.display = 'inline-flex';
   }
 
@@ -2084,7 +2120,19 @@ function renderUpdateBanner(): void {
   if (info.restart_required && info.installed_version) {
     el.updateBanner.classList.add('visible', 'done');
     el.updateBannerTitle.textContent = 'Agy Pi Flow 更新完成';
-    el.updateBannerText.textContent = `已更新至 v${info.installed_version}，请重载插件或重启 Antigravity 生效`;
+    el.updateBannerText.textContent = `已更新至 v${info.installed_version}，请在 MCP Servers 中刷新服务或重启 Antigravity 生效`;
+    el.updateDismissBtn.textContent = '知道了';
+    if (info.release_url) {
+      el.updateNotesBtn.style.display = 'inline-flex';
+      el.updateNotesBtn.textContent = 'Release';
+    }
+    return;
+  }
+
+  if (info.panel_reload_required && info.installed_version) {
+    el.updateBanner.classList.add('visible', 'done');
+    el.updateBannerTitle.textContent = 'Agy Pi Flow 已热升级';
+    el.updateBannerText.textContent = `已热升级至 v${info.installed_version}（后端与 /pi-exec 已立即生效），关闭并重开此面板即可加载新界面，无需重启客户端`;
     el.updateDismissBtn.textContent = '知道了';
     if (info.release_url) {
       el.updateNotesBtn.style.display = 'inline-flex';
@@ -2095,10 +2143,12 @@ function renderUpdateBanner(): void {
 
   if (info.has_update && info.latest_version && dismissedUpdateVersion !== info.latest_version) {
     el.updateBanner.classList.add('visible');
-    el.updateBannerTitle.textContent = '发现 Agy Pi Flow 新版本';
+    el.updateBannerTitle.textContent = autoInstallingActive ? '正在自动升级 Agy Pi Flow' : '发现 Agy Pi Flow 新版本';
     el.updateBannerText.textContent = info.is_git_checkout
       ? `发现新版本 v${info.latest_version}（当前 v${curVer}，开发仓库请 git pull && ./install.sh）`
-      : `发现新版本 v${info.latest_version}（当前 v${curVer}），点击一键更新即可升级。`;
+      : updateInstalling
+        ? `正在下载并热升级至 v${info.latest_version}（完成后自动生效，无需重启客户端）…`
+        : `发现新版本 v${info.latest_version}（当前 v${curVer}），点击一键更新即可升级。`;
     el.updateDismissBtn.textContent = '忽略此版本';
     if (info.release_url) {
       el.updateNotesBtn.style.display = 'inline-flex';
@@ -2117,19 +2167,38 @@ async function checkPluginUpdate(force = false): Promise<UpdateCheckResult | nul
   try {
     const res = await app.callServerTool({
       name: 'check_plugin_update',
-      arguments: {force},
+      arguments: {force, client_version: APP_VERSION},
     });
     const data = res?.structuredContent as UpdateCheckResult | undefined;
     if (!data) throw new Error('无版本信息返回');
+    if (typeof data.auto_update === 'boolean') autoUpdateEnabled = data.auto_update;
     updateInfo = data;
     updateErrorText = null;
     if (force) dismissedUpdateVersion = null;
     renderUpdateBanner();
+
+    const shouldAutoInstall = Boolean(
+      data.ok
+      && data.has_update
+      && data.latest_version
+      && data.auto_update === true
+      && !data.is_git_checkout
+      && !updateInstalling
+      && (force || autoUpdateAttemptedVersion !== data.latest_version),
+    );
+    if (shouldAutoInstall && data.latest_version) {
+      autoUpdateAttemptedVersion = data.latest_version;
+      if (force) showToast(`发现新版本 v${data.latest_version}，正在自动热升级…`);
+      void installPluginUpdate(true);
+      return data;
+    }
+
     if (force) {
       if (!data.ok) showToast(`检查更新失败：${data.error || '网络异常'}`);
-      else if (data.restart_required && data.installed_version) showToast(`已更新至 v${data.installed_version}，请重启 Antigravity 生效`);
+      else if (data.restart_required && data.installed_version) showToast(`已更新至 v${data.installed_version}，请刷新 MCP 服务或重启 Antigravity 生效`);
+      else if (data.panel_reload_required && data.installed_version) showToast(`已热升级至 v${data.installed_version}，重开此面板即可加载新界面`);
       else if (data.has_update && data.latest_version) showToast(`发现新版本 v${data.latest_version}`);
-      else showToast(`当前已是最新版本 v${data.current_version || '1.6.2'}`);
+      else showToast(`当前已是最新版本 v${data.current_version || APP_VERSION}（自动升级：${autoUpdateEnabled ? '开' : '关'}）`);
     }
     return data;
   } catch {
@@ -2138,37 +2207,82 @@ async function checkPluginUpdate(force = false): Promise<UpdateCheckResult | nul
   }
 }
 
-async function installPluginUpdate(): Promise<UpdateInstallResult | null> {
+async function installPluginUpdate(isAuto = false): Promise<UpdateInstallResult | null> {
   if (updateInstalling || !updateInfo?.latest_version) return null;
   updateInstalling = true;
+  autoInstallingActive = isAuto;
   updateErrorText = null;
   renderUpdateBanner();
   try {
     const res = await app.callServerTool({
       name: 'install_plugin_update',
-      arguments: {version: updateInfo.latest_version},
+      arguments: {version: updateInfo.latest_version, auto: isAuto},
     });
     const data = res?.structuredContent as UpdateInstallResult | undefined;
     if (!data || !data.ok) {
       const rollbackNote = data?.rolled_back ? '（已自动回滚原版本）' : '';
       updateErrorText = `${data?.error || '更新失败'}${rollbackNote}`;
-      showToast('更新失败');
+      showToast(isAuto ? '自动升级失败' : '更新失败');
       return data || null;
     }
+    const hotReloaded = Boolean(data.hot_reloaded);
+    const installedVer = data.installed_version || updateInfo.latest_version;
+    const restartReq = typeof data.restart_required === 'boolean' ? data.restart_required : !hotReloaded;
+    const panelReloadReq = Boolean(data.panel_reload_required);
     updateInfo = {
       ...updateInfo,
+      current_version: hotReloaded ? (data.current_version || installedVer) : updateInfo.current_version,
       has_update: false,
-      restart_required: Boolean(data.restart_required ?? true),
-      installed_version: data.installed_version || updateInfo.latest_version,
+      restart_required: restartReq,
+      panel_reload_required: !restartReq && panelReloadReq,
+      installed_version: installedVer,
     };
-    showToast(data.message || `已更新至 v${updateInfo.installed_version}`);
+    showToast(
+      data.message
+      || (hotReloaded && !panelReloadReq && !restartReq
+        ? `已热升级至 v${installedVer}，已立即生效`
+        : `已更新至 v${installedVer}`),
+    );
     return data;
   } catch {
     updateErrorText = '更新请求异常，请稍后重试或前往 Release 手动更新';
-    showToast('更新失败');
+    showToast(isAuto ? '自动升级失败' : '更新失败');
     return null;
   } finally {
     updateInstalling = false;
+    autoInstallingActive = false;
+    renderUpdateBanner();
+  }
+}
+
+async function toggleAutoUpdate(): Promise<void> {
+  if (autoUpdateToggling || updateInstalling) return;
+  autoUpdateToggling = true;
+  renderUpdateBanner();
+  const next = !autoUpdateEnabled;
+  try {
+    const res = await app.callServerTool({
+      name: 'check_plugin_update',
+      arguments: {force: false, client_version: APP_VERSION, set_auto_update: next},
+    });
+    const data = res?.structuredContent as UpdateCheckResult | undefined;
+    autoUpdateEnabled = typeof data?.auto_update === 'boolean' ? data.auto_update : next;
+    if (data) updateInfo = data;
+    showToast(autoUpdateEnabled ? '已开启自动升级（发现新版自动热更新）' : '已关闭自动升级（改为手动提示）');
+    if (
+      autoUpdateEnabled
+      && data?.ok
+      && data.has_update
+      && data.latest_version
+      && !data.is_git_checkout
+    ) {
+      autoUpdateAttemptedVersion = data.latest_version;
+      void installPluginUpdate(true);
+    }
+  } catch {
+    showToast('切换自动升级设置失败');
+  } finally {
+    autoUpdateToggling = false;
     renderUpdateBanner();
   }
 }
@@ -2177,8 +2291,17 @@ el.versionBtn.addEventListener('click', () => {
   void checkPluginUpdate(true);
 });
 
+el.versionBtn.addEventListener('contextmenu', e => {
+  e.preventDefault();
+  void toggleAutoUpdate();
+});
+
+el.updateAutoToggleBtn.addEventListener('click', () => {
+  void toggleAutoUpdate();
+});
+
 el.updateApplyBtn.addEventListener('click', () => {
-  void installPluginUpdate();
+  void installPluginUpdate(false);
 });
 
 el.updateNotesBtn.addEventListener('click', () => {
@@ -2191,6 +2314,8 @@ el.updateDismissBtn.addEventListener('click', () => {
     updateErrorText = null;
   } else if (updateInfo?.restart_required) {
     updateInfo = {...updateInfo, restart_required: false};
+  } else if (updateInfo?.panel_reload_required) {
+    updateInfo = {...updateInfo, panel_reload_required: false};
   } else if (updateInfo?.latest_version) {
     dismissedUpdateVersion = updateInfo.latest_version;
   }

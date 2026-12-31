@@ -12,6 +12,7 @@ Features:
 
 from __future__ import annotations
 
+import contextlib
 import hashlib
 import json
 import os
@@ -27,7 +28,12 @@ import xml.etree.ElementTree as ET
 import zipfile
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any
+from typing import Any, Iterator
+
+try:
+    import fcntl
+except ImportError:  # pragma: no cover - Windows fallback
+    fcntl = None  # type: ignore[assignment]
 
 DEFAULT_REPO_URL = "https://github.com/lvyuanx/agy-pi-flow"
 CACHE_TTL_SEC = 1800  # 30 minutes
@@ -51,6 +57,7 @@ MANAGED_PLUGIN_FILES = (
     "assets/logo.svg",
     "mcp_config.json",
     "server.py",
+    "board_core.py",
     "updater.py",
     "README.md",
     "LICENSE",
@@ -70,6 +77,7 @@ REQUIRED_UPDATE_FILES = (
     "plugin.json",
     "mcp_config.json",
     "server.py",
+    "board_core.py",
     "updater.py",
     "skills/pi-exec/SKILL.md",
     "skills/pi-exec/scripts/pi_exec.py",
@@ -102,6 +110,90 @@ def _cache_dir() -> Path:
 
 def _update_cache_path() -> Path:
     return _cache_dir() / "update_check.json"
+
+
+def _settings_path() -> Path:
+    return _cache_dir() / "settings.json"
+
+
+def _update_lock_path() -> Path:
+    return _cache_dir() / "update.lock"
+
+
+def _file_sha256(path: Path) -> str | None:
+    if not path.is_file():
+        return None
+    try:
+        return hashlib.sha256(path.read_bytes()).hexdigest().lower()
+    except OSError:
+        return None
+
+
+def _parse_bool_env(raw: str | None) -> bool | None:
+    if raw is None:
+        return None
+    val = raw.strip().lower()
+    if val in ("1", "true", "yes", "on"):
+        return True
+    if val in ("0", "false", "no", "off"):
+        return False
+    return None
+
+
+def get_update_settings() -> dict[str, Any]:
+    """Return persistent update preferences (auto_update defaults to True)."""
+    auto_update = True
+    path = _settings_path()
+    if path.is_file():
+        try:
+            data = json.loads(path.read_text(encoding="utf-8"))
+            if isinstance(data, dict) and isinstance(data.get("auto_update"), bool):
+                auto_update = data["auto_update"]
+        except Exception:
+            pass
+    env_override = _parse_bool_env(os.environ.get("AGY_PI_FLOW_AUTO_UPDATE"))
+    if env_override is not None:
+        auto_update = env_override
+    return {"auto_update": auto_update}
+
+
+def set_update_settings(*, auto_update: bool | None = None) -> dict[str, Any]:
+    current = get_update_settings()
+    if isinstance(auto_update, bool):
+        current["auto_update"] = auto_update
+    payload = {
+        "auto_update": bool(current["auto_update"]),
+        "updated_at": _utc_now_iso(),
+    }
+    try:
+        _atomic_write_json(_settings_path(), payload)
+    except Exception:
+        pass
+    return {"auto_update": bool(current["auto_update"])}
+
+
+@contextlib.contextmanager
+def _update_lock() -> Iterator[None]:
+    """Cross-process exclusive lock to prevent concurrent updates from racing."""
+    lock_path = _update_lock_path()
+    lock_path.parent.mkdir(parents=True, exist_ok=True)
+    fd = None
+    try:
+        fd = os.open(str(lock_path), os.O_CREAT | os.O_RDWR, 0o600)
+        if fcntl is not None:
+            fcntl.flock(fd, fcntl.LOCK_EX)
+        yield
+    finally:
+        if fd is not None:
+            try:
+                if fcntl is not None:
+                    fcntl.flock(fd, fcntl.LOCK_UN)
+            except OSError:
+                pass
+            try:
+                os.close(fd)
+            except OSError:
+                pass
 
 
 def _atomic_write_json(path: Path, payload: dict[str, Any]) -> None:
@@ -388,32 +480,46 @@ def check_for_updates(
     *,
     force: bool = False,
     fetcher: Any | None = None,
+    running_version: str | None = None,
+    client_version: str | None = None,
+    mcp_restart_required: bool = False,
 ) -> dict[str, Any]:
-    current_version = get_current_version(plugin_root)
+    disk_version = get_current_version(plugin_root)
+    current_version = normalize_version(running_version) or disk_version
+    client_ver = normalize_version(client_version)
     owner, repo = get_repo_slug(plugin_root)
     repo_url = f"https://github.com/{owner}/{repo}"
     cache = _read_update_cache() or {}
+    settings = get_update_settings()
+    auto_update = bool(settings.get("auto_update", True))
     now = time.time()
 
-    pending_restart_ver = normalize_version(cache.get("installed_version"))
-    restart_required = bool(
-        pending_restart_ver and (compare_versions(pending_restart_ver, current_version) or 0) > 0
+    disk_ahead = (compare_versions(disk_version, current_version) or 0) > 0
+    restart_required = bool(mcp_restart_required) or disk_ahead
+    panel_reload_required = bool(
+        not restart_required
+        and client_ver
+        and (compare_versions(current_version, client_ver) or 0) > 0
     )
+    installed_ver = disk_version if (restart_required or panel_reload_required) else None
 
     if not force and cache.get("repo") == f"{owner}/{repo}":
         cached_at = float(cache.get("checked_epoch") or 0)
         if cached_at > 0 and (now - cached_at) < CACHE_TTL_SEC and cache.get("latest_version"):
             latest_ver = str(cache["latest_version"])
-            cmp_val = compare_versions(latest_ver, current_version)
+            cmp_val = compare_versions(latest_ver, disk_version)
             has_update = bool(cmp_val is not None and cmp_val > 0 and not restart_required)
             return {
                 "ok": True,
                 "cached": True,
                 "current_version": current_version,
+                "disk_version": disk_version,
                 "latest_version": latest_ver,
                 "has_update": has_update,
+                "auto_update": auto_update,
                 "restart_required": restart_required,
-                "installed_version": pending_restart_ver if restart_required else None,
+                "panel_reload_required": panel_reload_required,
+                "installed_version": installed_ver,
                 "is_git_checkout": _is_git_checkout(plugin_root),
                 "repo_url": repo_url,
                 "release_url": cache.get("release_url") or f"{repo_url}/releases",
@@ -452,10 +558,13 @@ def check_for_updates(
                 "cached": False,
                 "no_releases": True,
                 "current_version": current_version,
-                "latest_version": current_version,
+                "disk_version": disk_version,
+                "latest_version": disk_version,
                 "has_update": False,
+                "auto_update": auto_update,
                 "restart_required": restart_required,
-                "installed_version": pending_restart_ver if restart_required else None,
+                "panel_reload_required": panel_reload_required,
+                "installed_version": installed_ver,
                 "is_git_checkout": _is_git_checkout(plugin_root),
                 "repo_url": repo_url,
                 "release_url": f"{repo_url}/releases",
@@ -476,10 +585,13 @@ def check_for_updates(
                 "cached": False,
                 "no_releases": True,
                 "current_version": current_version,
-                "latest_version": current_version,
+                "disk_version": disk_version,
+                "latest_version": disk_version,
                 "has_update": False,
+                "auto_update": auto_update,
                 "restart_required": restart_required,
-                "installed_version": pending_restart_ver if restart_required else None,
+                "panel_reload_required": panel_reload_required,
+                "installed_version": installed_ver,
                 "is_git_checkout": _is_git_checkout(plugin_root),
                 "repo_url": repo_url,
                 "release_url": f"{repo_url}/releases",
@@ -508,10 +620,13 @@ def check_for_updates(
             "ok": False,
             "error": last_error or "无法检查 GitHub Release 更新",
             "current_version": current_version,
+            "disk_version": disk_version,
             "latest_version": None,
             "has_update": False,
+            "auto_update": auto_update,
             "restart_required": restart_required,
-            "installed_version": pending_restart_ver if restart_required else None,
+            "panel_reload_required": panel_reload_required,
+            "installed_version": installed_ver,
             "is_git_checkout": _is_git_checkout(plugin_root),
             "repo_url": repo_url,
             "release_url": f"{repo_url}/releases",
@@ -519,7 +634,7 @@ def check_for_updates(
         }
 
     latest_ver = release_info["latest_version"]
-    cmp_val = compare_versions(latest_ver, current_version)
+    cmp_val = compare_versions(latest_ver, disk_version)
     has_update = bool(cmp_val is not None and cmp_val > 0 and not restart_required)
     checked_at = _utc_now_iso()
 
@@ -535,7 +650,7 @@ def check_for_updates(
         "download_url": release_info["download_url"],
         "sha256_url": release_info.get("sha256_url"),
         "source": release_info["source"],
-        "installed_version": pending_restart_ver if restart_required else None,
+        "installed_version": installed_ver,
     }
     try:
         _atomic_write_json(_update_cache_path(), cache_payload)
@@ -546,10 +661,13 @@ def check_for_updates(
         "ok": True,
         "cached": False,
         "current_version": current_version,
+        "disk_version": disk_version,
         "latest_version": latest_ver,
         "has_update": has_update,
+        "auto_update": auto_update,
         "restart_required": restart_required,
-        "installed_version": pending_restart_ver if restart_required else None,
+        "panel_reload_required": panel_reload_required,
+        "installed_version": installed_ver,
         "is_git_checkout": _is_git_checkout(plugin_root),
         "repo_url": repo_url,
         "release_url": release_info["release_url"],
@@ -626,19 +744,39 @@ def apply_update(
     *,
     target_version: str | None = None,
     fetcher: Any | None = None,
+    running_version: str | None = None,
 ) -> dict[str, Any]:
     plugin_root = plugin_root.resolve()
-    current_version = get_current_version(plugin_root)
+    initial_version = normalize_version(running_version) or get_current_version(plugin_root)
 
     if _is_git_checkout(plugin_root) and not os.environ.get("AGY_PI_FLOW_ALLOW_DEV_UPDATE"):
         return {
             "ok": False,
             "error": "当前运行在 Git 开发仓库中，请使用 `git pull && ./install.sh` 更新，避免覆盖本地开发代码。",
-            "current_version": current_version,
+            "current_version": initial_version,
             "is_git_checkout": True,
         }
 
-    info = check_for_updates(plugin_root, force=True, fetcher=fetcher)
+    with _update_lock():
+        return _apply_update_locked(
+            plugin_root,
+            target_version=target_version,
+            fetcher=fetcher,
+            running_version=running_version,
+        )
+
+
+def _apply_update_locked(
+    plugin_root: Path,
+    *,
+    target_version: str | None = None,
+    fetcher: Any | None = None,
+    running_version: str | None = None,
+) -> dict[str, Any]:
+    disk_version = get_current_version(plugin_root)
+    current_version = normalize_version(running_version) or disk_version
+
+    info = check_for_updates(plugin_root, force=True, fetcher=fetcher, running_version=current_version)
     if not info.get("ok"):
         return {
             "ok": False,
@@ -659,15 +797,20 @@ def apply_update(
                 "latest_version": latest_version,
             }
 
-    cmp_val = compare_versions(latest_version, current_version)
+    cmp_val = compare_versions(latest_version, disk_version)
     if cmp_val is None or cmp_val <= 0:
         return {
             "ok": True,
             "already_latest": True,
             "current_version": current_version,
-            "latest_version": latest_version or current_version,
+            "disk_version": disk_version,
+            "installed_version": disk_version,
+            "latest_version": latest_version or disk_version,
             "restart_required": bool(info.get("restart_required")),
-            "message": f"当前已是最新版本 v{current_version}",
+            "panel_reload_required": bool(info.get("panel_reload_required")),
+            "hot_reloaded": False,
+            "release_url": info.get("release_url") or "",
+            "message": f"当前已是最新版本 v{disk_version}",
         }
 
     download_url = str(info.get("download_url") or "")
@@ -751,6 +894,10 @@ def apply_update(
                 "latest_version": latest_version,
             }
 
+    before_ui_sha = _file_sha256(plugin_root / "ui" / "dist" / "board.html")
+    before_mcp_sha = _file_sha256(plugin_root / "mcp_config.json")
+    before_server_sha = _file_sha256(plugin_root / "server.py")
+
     staging_root = Path(tempfile.mkdtemp(prefix=".agy-pi-flow-stage-", dir=str(plugin_root.parent)))
     backup_root = Path(tempfile.mkdtemp(prefix=".agy-pi-flow-backup-", dir=str(plugin_root.parent)))
     backed_up: list[str] = []
@@ -805,7 +952,14 @@ def apply_update(
 
         _refresh_bin_symlink(plugin_root)
 
-        # Persist installed_version in cache so UI knows restart is pending
+        after_ui_sha = _file_sha256(plugin_root / "ui" / "dist" / "board.html")
+        after_mcp_sha = _file_sha256(plugin_root / "mcp_config.json")
+        after_server_sha = _file_sha256(plugin_root / "server.py")
+        ui_changed = after_ui_sha != before_ui_sha
+        mcp_config_changed = after_mcp_sha != before_mcp_sha
+        server_entrypoint_changed = after_server_sha != before_server_sha
+
+        # Persist update metadata in cache
         cache = _read_update_cache() or {}
         cache["installed_version"] = latest_version
         cache["latest_version"] = latest_version
@@ -822,7 +976,14 @@ def apply_update(
             "sha256": actual_sha,
             "sha256_verified": sha_verified,
             "files_updated": len(updated_files),
+            "updated_files": updated_files,
+            "ui_changed": ui_changed,
+            "mcp_config_changed": mcp_config_changed,
+            "server_entrypoint_changed": server_entrypoint_changed,
             "restart_required": True,
+            "panel_reload_required": ui_changed,
+            "hot_reloaded": False,
+            "reload_scope": "mcp_server",
             "release_url": info.get("release_url") or "",
             "message": f"已更新至 v{latest_version}，请重载插件或重启 Antigravity 生效。",
         }
