@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 """Pi Exec runner for Antigravity-orchestrated Pi CLI workflows.
 
-Pure Python 3 standard library implementation providing 7 subcommands:
+Pure Python 3 standard library implementation providing 8 subcommands:
+  - config: Show, save, or reset global and per-repository execution defaults
   - models: Query available models via `pi --list-models` (with short-TTL cache & fallback to models.json)
   - parse:  Parse `/pi-exec` user arguments into locked provider/model/effort and plan
   - start:  Launch a new Pi CLI JSONL session with live progress, dual timeouts, budget guard, and strict model verification
@@ -35,7 +36,6 @@ except ImportError:  # Windows: retain atomic writes without POSIX advisory lock
 
 _STATE_WRITE_LOCK = threading.RLock()
 
-DEFAULT_MODEL = "gpt-6-astra"
 DEFAULT_EFFORT = "low"
 DEFAULT_TIMEOUT = 900
 DEFAULT_IDLE_TIMEOUT = 180
@@ -309,12 +309,18 @@ def _ensure_ai_gitignore(repo: Path) -> Path:
     return gi
 
 
-def _file_sig(path: Path) -> tuple[float, int] | None:
+def _file_sig(path: Path) -> tuple[int, int] | None:
     try:
         st = path.stat()
-        return (st.st_mtime, st.st_size)
+        return (st.st_mtime_ns, st.st_size)
     except OSError:
         return None
+
+
+def _model_source_signatures(models_json_path: Path) -> dict[str, Any]:
+    # Authentication contents are never opened; only filesystem metadata is needed.
+    paths = (models_json_path, models_json_path.with_name("auth.json"), get_pi_settings_path())
+    return {str(path): list(sig) if (sig := _file_sig(path)) else None for path in paths}
 
 
 def _read_models_cache(models_json_path: Path) -> list[dict[str, Any]] | None:
@@ -330,14 +336,7 @@ def _read_models_cache(models_json_path: Path) -> list[dict[str, Any]] | None:
             return None
         if data.get("models_json_path") != str(models_json_path):
             return None
-        cur_sig = _file_sig(models_json_path)
-        cached_sig = data.get("models_json_sig")
-        if cur_sig is not None:
-            if not isinstance(cached_sig, list) or len(cached_sig) != 2:
-                return None
-            if float(cached_sig[0]) != cur_sig[0] or int(cached_sig[1]) != cur_sig[1]:
-                return None
-        elif cached_sig is not None:
+        if data.get("source_signatures") != _model_source_signatures(models_json_path):
             return None
         models = data.get("models")
         if isinstance(models, list) and models:
@@ -351,17 +350,14 @@ def _write_models_cache(models_json_path: Path, models: list[dict[str, Any]]) ->
     cache_path = get_models_cache_path()
     try:
         cache_path.parent.mkdir(parents=True, exist_ok=True)
-        sig = _file_sig(models_json_path)
         payload = {
-            "version": 1,
+            "version": 2,
             "cached_at": time.time(),
             "models_json_path": str(models_json_path),
-            "models_json_sig": [sig[0], sig[1]] if sig is not None else None,
+            "source_signatures": _model_source_signatures(models_json_path),
             "models": models,
         }
-        tmp_path = cache_path.with_suffix(".json.tmp")
-        tmp_path.write_text(json.dumps(payload, ensure_ascii=False), encoding="utf-8")
-        tmp_path.replace(cache_path)
+        _atomic_write_json(cache_path, payload)
     except Exception:
         pass
 
@@ -376,7 +372,7 @@ def _load_models_json_metadata() -> tuple[list[dict[str, Any]], dict[tuple[str, 
         data = json.loads(path.read_text(encoding="utf-8"))
     except Exception:
         return entries, meta_map
-    providers = data.get("providers")
+    providers = data.get("providers") if isinstance(data, dict) else None
     if not isinstance(providers, dict):
         return entries, meta_map
     for prov_name, prov_obj in providers.items():
@@ -396,14 +392,17 @@ def _load_models_json_metadata() -> tuple[list[dict[str, Any]], dict[tuple[str, 
             inputs = item.get("input") if isinstance(item.get("input"), list) else []
             entry = {
                 "provider": str(prov_name),
+                "provider_name": prov_obj["name"] if isinstance(prov_obj.get("name"), str) else str(prov_name),
                 "model": model_id,
                 "full_id": f"{prov_name}/{model_id}",
-                "name": str(item.get("name") or model_id),
+                "name": item["name"] if isinstance(item.get("name"), str) else model_id,
                 "context": ctx_str,
                 "max_out": max_out_str,
                 "thinking": bool(item.get("reasoning", False)),
                 "images": "image" in inputs,
-                "thinking_level_map": item.get("thinkingLevelMap") if isinstance(item.get("thinkingLevelMap"), dict) else None,
+                "thinking_level_map": {key: value for key, value in item["thinkingLevelMap"].items()
+                                       if key in VALID_EFFORTS and isinstance(value, str) and resolve_effort(value) is not None}
+                                      if isinstance(item.get("thinkingLevelMap"), dict) else None,
             }
             entries.append(entry)
             meta_map[(str(prov_name).lower(), model_id.lower())] = entry
@@ -447,6 +446,7 @@ def parse_list_models_output(stdout_text: str, meta_map: dict[tuple[str, str], d
             images = meta["images"]
         entry: dict[str, Any] = {
             "provider": provider,
+            "provider_name": meta.get("provider_name") or provider,
             "model": model_id,
             "full_id": f"{provider}/{model_id}",
             "name": meta.get("name") or model_id,
@@ -621,105 +621,246 @@ def _validate_model_and_effort(
     return None
 
 
-def resolve_default_model_and_effort(
-    catalog: list[dict[str, Any]],
-) -> tuple[dict[str, Any] | None, str | None, dict[str, Any] | None]:
-    """Resolve default model and effort portably across any Pi CLI environment.
+def get_plugin_config_path() -> Path:
+    override = os.environ.get("AGY_PI_FLOW_CONFIG")
+    if override:
+        return Path(override).expanduser()
+    root = Path(os.environ.get("XDG_CONFIG_HOME") or "~/.config").expanduser()
+    return root / "agy-pi-flow" / "config.json"
 
-    Model precedence:
-      1. PI_EXEC_DEFAULT_MODEL env var (supports optional `provider/model[:effort]`)
-      2. DEFAULT_MODEL (`gpt-6-astra`) if present in catalog
-      3. `defaultModel` (with optional `defaultProvider`) from Pi's `settings.json`
-      4. First thinking-capable model in catalog, else catalog[0]
 
-    Effort precedence:
-      1. PI_EXEC_DEFAULT_EFFORT env var (if set)
-      2. Colon effort suffix from PI_EXEC_DEFAULT_MODEL (if set)
-      3. DEFAULT_EFFORT (`low`) when resolved model supports thinking, else `off`
-    """
-    if not catalog:
-        return None, None, {
-            "ok": False,
-            "error": "No available models discovered from `pi --list-models` or models.json.",
-            "available_models": [],
-            "valid_efforts": list(VALID_EFFORTS),
-        }
+def _norm_config_repo(repo: str | Path | None) -> str | None:
+    return str(Path(repo).expanduser().resolve()) if repo else None
 
-    env_model_raw = (os.environ.get("PI_EXEC_DEFAULT_MODEL") or "").strip()
-    env_effort_raw = (os.environ.get("PI_EXEC_DEFAULT_EFFORT") or "").strip()
 
-    env_effort: str | None = None
-    if env_effort_raw:
-        env_effort = resolve_effort(env_effort_raw)
-        if env_effort is None:
-            return None, None, {
-                "ok": False,
-                "error": f"Invalid PI_EXEC_DEFAULT_EFFORT: '{env_effort_raw}'",
-                "valid_efforts": list(VALID_EFFORTS),
-                "available_models": format_available_models(catalog),
-            }
+def _config_selection(value: Any) -> dict[str, str]:
+    if not isinstance(value, dict):
+        return {}
+    return {key: value[key].strip() for key in ("provider", "model", "effort", "updated_at")
+            if isinstance(value.get(key), str) and value[key].strip()}
 
-    entry: dict[str, Any] | None = None
-    colon_effort: str | None = None
 
-    if env_model_raw:
-        cand = env_model_raw
-        if ":" in cand and not cand.lower().startswith(("http:", "https:")):
-            left, right = cand.rsplit(":", 1)
-            if left:
-                cand = left
-                colon_effort = resolve_effort(right)
-                if colon_effort is None:
-                    return None, None, {
-                        "ok": False,
-                        "error": f"Invalid thinking effort in PI_EXEC_DEFAULT_MODEL '{env_model_raw}': '{right}'",
-                        "valid_efforts": list(VALID_EFFORTS),
-                        "available_models": format_available_models(catalog),
-                    }
-        status, matched = match_model_in_catalog(cand, catalog)
-        if status == "ambiguous":
-            return None, None, {
-                "ok": False,
-                "error": f"Ambiguous PI_EXEC_DEFAULT_MODEL '{cand}'; specify provider/model.",
-                "matches": [m["full_id"] for m in matched],
-                "available_models": format_available_models(catalog),
-            }
-        if status != "matched":
-            return None, None, {
-                "ok": False,
-                "error": f"PI_EXEC_DEFAULT_MODEL '{env_model_raw}' not found in available models.",
-                "available_models": format_available_models(catalog),
-                "valid_efforts": list(VALID_EFFORTS),
-            }
-        entry = matched
+def load_plugin_config() -> dict[str, Any]:
+    """Load only our public schema; invalid or missing files are empty configuration."""
+    try:
+        raw = json.loads(get_plugin_config_path().read_text(encoding="utf-8"))
+        if not isinstance(raw, dict) or raw.get("version", 1) != 1:
+            return {}
+        result: dict[str, Any] = {"version": 1}
+        default = _config_selection(raw.get("default"))
+        if default:
+            result["default"] = default
+        if isinstance(raw.get("updated_at"), str):
+            result["updated_at"] = raw["updated_at"]
+        repos = raw.get("repos")
+        if isinstance(repos, dict):
+            result["repos"] = {key: selection for key, value in repos.items()
+                               if isinstance(key, str) and (selection := _config_selection(value))}
+        return result
+    except (OSError, ValueError, TypeError):
+        return {}
+
+
+def summarize_providers(catalog: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    default_provider, _ = _read_pi_settings_defaults()
+    providers: dict[str, dict[str, Any]] = {}
+    for model in catalog:
+        provider = model["provider"]
+        summary = providers.setdefault(provider, {
+            "id": provider, "label": model.get("provider_name") or provider,
+            "model_count": 0, "thinking_count": 0,
+            "is_pi_default": provider == default_provider,
+        })
+        summary["model_count"] += 1
+        summary["thinking_count"] += int(bool(model.get("thinking")))
+    return list(providers.values())
+
+
+def _config_inputs(repo: str | Path | None = None) -> tuple[dict[str, Any], dict[str, str], str, dict[str, Any]]:
+    config = load_plugin_config()
+    repo_key = _norm_config_repo(repo)
+    repo_config = config.get("repos", {}).get(repo_key, {})
+    pi_provider, pi_model = _read_pi_settings_defaults()
+    pi_default = {"provider": pi_provider, "model": pi_model,
+                  "full_id": f"{pi_provider}/{pi_model}" if pi_provider and pi_model else pi_model}
+    if repo_config:
+        selected, source = repo_config, "repo"
+    elif config.get("default"):
+        selected, source = config["default"], "global"
+    elif pi_model:
+        selected, source = {"provider": pi_provider, "model": pi_model}, "pi_settings"
     else:
-        status, matched = match_model_in_catalog(DEFAULT_MODEL, catalog)
+        selected, source = {}, "catalog_fallback"
+    return config, dict(selected), source, pi_default
+
+
+def get_effective_config_fast(repo: str | Path | None = None) -> dict[str, Any]:
+    """Polling summary: no catalog reads or subprocesses; validity needs a snapshot."""
+    config, selected, source, pi_default = _config_inputs(repo)
+    env_model = (os.environ.get("PI_EXEC_DEFAULT_MODEL") or "").strip()
+    env_effort = (os.environ.get("PI_EXEC_DEFAULT_EFFORT") or "").strip()
+    model = selected.get("model")
+    provider = selected.get("provider")
+    effort = selected.get("effort")
+    if env_model:
+        model = env_model
+        provider = None
+        effort = None
+        if ":" in model:
+            model, effort = model.rsplit(":", 1)
+        source = "env"
+    if model and "/" in model:
+        provider, model = model.split("/", 1)
+    if env_effort:
+        effort = env_effort
+        source = "env"
+    return {
+        "provider": provider, "model": model,
+        "full_id": f"{provider}/{model}" if provider and model else model,
+        "effort": resolve_effort(effort) or effort or DEFAULT_EFFORT,
+        "source": source, "has_global": bool(config.get("default")),
+        "has_repo_override": bool(config.get("repos", {}).get(_norm_config_repo(repo))),
+        "env_overridden": bool(env_model or env_effort), "pi_default": pi_default,
+    }
+
+
+def resolve_default_model_and_effort_detailed(
+    catalog: list[dict[str, Any]], repo: str | Path | None = None,
+) -> tuple[dict[str, Any] | None, str | None, dict[str, Any] | None, str]:
+    _, selected, source, _ = _config_inputs(repo)
+    env_model = (os.environ.get("PI_EXEC_DEFAULT_MODEL") or "").strip()
+    env_effort = (os.environ.get("PI_EXEC_DEFAULT_EFFORT") or "").strip()
+    candidate = env_model or selected.get("model")
+    provider = None if env_model else selected.get("provider")
+    colon_effort = None
+    model_source = "env" if env_model else source
+    source = "env" if env_model or env_effort else source
+    error_base = {"ok": False, "available_models": format_available_models(catalog),
+                  "valid_efforts": list(VALID_EFFORTS)}
+    if candidate and ":" in candidate:
+        candidate, colon_effort = candidate.rsplit(":", 1)
+    entry = None
+    if candidate:
+        status, matched = match_model_in_catalog(candidate, catalog, explicit_provider=provider)
         if status == "matched":
             entry = matched
+        elif model_source in ("repo", "global"):
+            return None, None, {**error_base, "stale_config": True, "config_source": model_source,
+                "configured": selected,
+                "error": f"Saved {model_source} model '{provider or ''}/{candidate}' is unavailable. Update it in the board settings or with pi-exec config set."}, source
+        elif env_model:
+            return None, None, {**error_base, "error": f"Invalid or ambiguous PI_EXEC_DEFAULT_MODEL '{env_model}'; specify an available provider/model."}, source
+    if entry is None:
+        if not catalog:
+            return None, None, {**error_base, "error": "No available models discovered from `pi --list-models` or models.json."}, source
+        entry = next((item for item in catalog if item.get("thinking")), catalog[0])
+        model_source = "catalog_fallback"
+        source = "env" if env_effort else model_source
+    effort_raw = env_effort or colon_effort or (selected.get("effort") if not env_model and model_source in ("repo", "global") else None)
+    effort = resolve_effort(effort_raw) if effort_raw else (DEFAULT_EFFORT if entry.get("thinking") else "off")
+    if effort is None:
+        return entry, None, {**error_base, "error": f"Invalid thinking effort: '{effort_raw}'"}, source
+    error = _validate_model_and_effort(entry, effort, catalog)
+    return entry, effort, error, source
 
-        if entry is None:
-            pi_prov, pi_mod = _read_pi_settings_defaults()
-            if pi_mod:
-                st_s, m_s = match_model_in_catalog(pi_mod, catalog, explicit_provider=pi_prov)
-                if st_s == "matched":
-                    entry = m_s
-                elif pi_prov:
-                    st_s2, m_s2 = match_model_in_catalog(pi_mod, catalog)
-                    if st_s2 == "matched":
-                        entry = m_s2
 
-        if entry is None:
-            thinking_models = [m for m in catalog if m.get("thinking", False)]
-            entry = thinking_models[0] if thinking_models else catalog[0]
+def resolve_default_model_and_effort(
+    catalog: list[dict[str, Any]], repo: str | Path | None = None,
+) -> tuple[dict[str, Any] | None, str | None, dict[str, Any] | None]:
+    entry, effort, error, _ = resolve_default_model_and_effort_detailed(catalog, repo)
+    return entry, effort, error
 
-    chosen_effort = env_effort or colon_effort
-    if chosen_effort is None:
-        chosen_effort = DEFAULT_EFFORT if entry.get("thinking", False) else "off"
 
-    err = _validate_model_and_effort(entry, chosen_effort, catalog)
-    if err is not None:
-        return None, None, err
-    return entry, chosen_effort, None
+def update_plugin_config(*, scope: str, action: str, catalog: list[dict[str, Any]],
+                         repo: str | Path | None = None, provider: str | None = None,
+                         model: str | None = None, effort: str | None = None) -> dict[str, Any]:
+    error_base = {"ok": False, "available_models": format_available_models(catalog), "valid_efforts": list(VALID_EFFORTS)}
+    if action not in ("set", "reset") or scope not in (("global", "repo", "all") if action == "reset" else ("global", "repo")):
+        return {**error_base, "error": "Invalid config scope or action."}
+    repo_key = _norm_config_repo(repo)
+    if scope == "repo" and not repo_key:
+        return {**error_base, "error": "Repository scope requires --repo."}
+    path = get_plugin_config_path()
+    native_paths = {get_models_json_path().resolve(), get_pi_settings_path().resolve(), get_models_json_path().with_name("auth.json").resolve()}
+    if path.resolve() in native_paths:
+        return {**error_base, "error": "Plugin config path must not point to a Pi native configuration file."}
+    try:
+        with _STATE_WRITE_LOCK:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            with path.with_suffix(".lock").open("a") as lock:
+                if fcntl is not None:
+                    fcntl.flock(lock.fileno(), fcntl.LOCK_EX)
+                try:
+                    config = load_plugin_config()
+                    if action == "reset":
+                        if scope in ("global", "all"):
+                            config.pop("default", None)
+                        if scope == "all":
+                            config.pop("repos", None)
+                        elif scope == "repo":
+                            config.get("repos", {}).pop(repo_key, None)
+                    else:
+                        current, current_effort, _, _ = resolve_default_model_and_effort_detailed(catalog, repo if scope == "repo" else None)
+                        candidate = model
+                        suffix = None
+                        if candidate and ":" in candidate:
+                            candidate, suffix = candidate.rsplit(":", 1)
+                        if not candidate:
+                            pool = [item for item in catalog if not provider or item["provider"].lower() == provider.lower()]
+                            selected = current if current in pool else next(iter(pool), None)
+                            if selected:
+                                candidate = selected["full_id"]
+                        status, entry = match_model_in_catalog(candidate or "", catalog, explicit_provider=provider)
+                        if status != "matched":
+                            return {**error_base, "error": f"Unknown or ambiguous model '{candidate or ''}' for provider '{provider or ''}'; select provider/model."}
+                        effort_raw = effort if effort is not None else suffix
+                        if effort_raw is not None:
+                            resolved_effort = resolve_effort(effort_raw)
+                            if resolved_effort is None:
+                                return {**error_base, "error": f"Invalid thinking effort: '{effort_raw}'"}
+                        elif not entry.get("thinking"):
+                            resolved_effort = "off"
+                        else:
+                            resolved_effort = current_effort if current == entry and current_effort else DEFAULT_EFFORT
+                        validation = _validate_model_and_effort(entry, resolved_effort, catalog)
+                        if validation:
+                            return validation
+                        selection = {"provider": entry["provider"], "model": entry["model"], "effort": resolved_effort}
+                        if scope == "global":
+                            config["default"] = selection
+                        else:
+                            config.setdefault("repos", {})[repo_key] = {**selection, "updated_at": utc_now_iso()}
+                    config.update(version=1, updated_at=utc_now_iso())
+                    _atomic_write_json(path, config)
+                    return {"ok": True, "config": config}
+                finally:
+                    if fcntl is not None:
+                        fcntl.flock(lock.fileno(), fcntl.LOCK_UN)
+    except OSError as exc:
+        return {**error_base, "error": f"Unable to save plugin configuration: {exc}"}
+
+
+def build_config_snapshot(repo: str | Path | None = None, refresh_models: bool = False) -> dict[str, Any]:
+    models, catalog_source, catalog_note = fetch_available_models(refresh=refresh_models)
+    config = load_plugin_config()
+    repo_key = _norm_config_repo(repo)
+    effective = get_effective_config_fast(repo)
+    entry, effort, error, source = resolve_default_model_and_effort_detailed(models, repo)
+    if entry:
+        effective.update(provider=entry["provider"], model=entry["model"], full_id=entry["full_id"], effort=effort)
+    effective.update(source=source, valid=error is None, warning=error.get("error") if error else None)
+    if error:
+        effective.update({key: value for key, value in error.items() if key in ("stale_config", "configured", "config_source")})
+    return {
+        "ok": True, "config_path": str(get_plugin_config_path()), "repo": repo_key,
+        "global_config": config.get("default"), "repo_config": config.get("repos", {}).get(repo_key),
+        "repo_overrides": config.get("repos", {}),
+        "env_override": {"model": os.environ.get("PI_EXEC_DEFAULT_MODEL") or None,
+                         "effort": os.environ.get("PI_EXEC_DEFAULT_EFFORT") or None},
+        "pi_default": effective["pi_default"], "effective": effective,
+        "providers": summarize_providers(models), "models": models,
+        "valid_efforts": list(VALID_EFFORTS), "catalog_source": catalog_source, "catalog_note": catalog_note,
+    }
 
 
 def _default_effort_for_entry(entry: dict[str, Any], default_effort: str) -> str:
@@ -733,15 +874,15 @@ def _default_effort_for_entry(entry: dict[str, Any], default_effort: str) -> str
     return default_effort if default_effort in VALID_EFFORTS else DEFAULT_EFFORT
 
 
-def parse_raw_args(raw: str, catalog: list[dict[str, Any]]) -> tuple[dict[str, Any], int]:
+def parse_raw_args(raw: str, catalog: list[dict[str, Any]], repo: str | Path | None = None) -> tuple[dict[str, Any], int]:
     cleaned = raw.strip()
     if cleaned == "/pi-exec":
         cleaned = ""
     elif re.match(r"^/pi-exec\s+", cleaned):
         cleaned = re.sub(r"^/pi-exec\s+", "", cleaned, count=1).strip()
 
-    default_entry, default_effort, default_err = resolve_default_model_and_effort(catalog)
-    if default_err is not None or default_entry is None or default_effort is None:
+    default_entry, default_effort, default_err = resolve_default_model_and_effort(catalog, repo)
+    if not cleaned and (default_err is not None or default_entry is None or default_effort is None):
         return (
             default_err
             or {
@@ -813,7 +954,7 @@ def parse_raw_args(raw: str, catalog: list[dict[str, Any]]) -> tuple[dict[str, A
                 "available_models": format_available_models(catalog),
             }, 2
 
-    effort = default_effort
+    effort = default_effort or DEFAULT_EFFORT
     if matched_entry is not None:
         if effort_from_colon is not None:
             effort = effort_from_colon
@@ -854,6 +995,8 @@ def parse_raw_args(raw: str, catalog: list[dict[str, Any]]) -> tuple[dict[str, A
             effort = default_effort
             consumed = 0
 
+    if not explicit_model and (default_entry is None or (default_err and not explicit_effort)):
+        return default_err or {"ok": False, "error": "Unable to resolve default model."}, 2
     err_payload = _validate_model_and_effort(matched_entry, effort, catalog)
     if err_payload is not None:
         return err_payload, 2
@@ -2004,12 +2147,13 @@ def _resolve_model_args(
     model_arg: str | None,
     effort_arg: str | None,
     catalog: list[dict[str, Any]],
+    repo: str | Path | None = None,
 ) -> tuple[dict[str, Any] | None, str | None, dict[str, Any] | None]:
-    default_entry, default_effort, default_err = resolve_default_model_and_effort(catalog)
+    default_entry, default_effort, default_err = resolve_default_model_and_effort(catalog, repo)
 
     colon_effort_raw: str | None = None
     if model_arg is None:
-        if default_err is not None or default_entry is None or default_effort is None:
+        if default_entry is None or (default_err is not None and effort_arg is None):
             return None, None, default_err or {
                 "ok": False,
                 "error": "Unable to resolve default model from available models.",
@@ -2534,13 +2678,31 @@ def _execute_round(
     return exit_code
 
 
+def cmd_config(args: argparse.Namespace) -> int:
+    if args.config_action == "show":
+        emit_json(build_config_snapshot(args.repo, args.refresh_models))
+        return 0
+    if args.config_action == "reset" and args.all and args.repo:
+        emit_json({"ok": False, "error": "--all and --repo cannot be combined."})
+        return 2
+    scope = "all" if getattr(args, "all", False) else ("repo" if args.repo else "global")
+    catalog = fetch_available_models(refresh=args.refresh_models)[0] if args.config_action == "set" else []
+    result = update_plugin_config(scope=scope, action=args.config_action, catalog=catalog, repo=args.repo,
+                                  provider=getattr(args, "provider", None), model=getattr(args, "model", None),
+                                  effort=getattr(args, "effort", None))
+    emit_json(result)
+    return 0 if result.get("ok") else 2
+
+
 def cmd_models(args: argparse.Namespace) -> int:
     models, source, note = fetch_available_models(refresh=bool(args.refresh))
-    def_entry, def_effort, def_err = resolve_default_model_and_effort(models) if models else (None, None, None)
+    def_entry, def_effort, def_err, default_source = resolve_default_model_and_effort_detailed(models, getattr(args, "repo", None))
     payload: dict[str, Any] = {
         "ok": len(models) > 0,
         "source": source,
-        "default_model": def_entry["full_id"] if def_entry else DEFAULT_MODEL,
+        "default_model": def_entry["full_id"] if def_entry else None,
+        "default_source": default_source,
+        "providers": summarize_providers(models),
         "default_effort": def_effort if def_effort else DEFAULT_EFFORT,
         "valid_efforts": list(VALID_EFFORTS),
         "count": len(models),
@@ -2565,7 +2727,7 @@ def cmd_parse(args: argparse.Namespace) -> int:
             }
         )
         return 2
-    payload, rc = parse_raw_args(args.raw, models)
+    payload, rc = parse_raw_args(args.raw, models, getattr(args, "repo", None))
     emit_json(payload)
     return rc
 
@@ -2609,7 +2771,7 @@ def cmd_start(args: argparse.Namespace) -> int:
         emit_json({"ok": False, "status": "error", "exit_code": 2, "error": "No available models found"})
         return 2
 
-    matched, final_effort, err = _resolve_model_args(args.provider, args.model, args.effort, catalog)
+    matched, final_effort, err = _resolve_model_args(args.provider, args.model, args.effort, catalog, repo)
     if err is not None or matched is None or final_effort is None:
         out = dict(err or {"ok": False, "error": "Invalid model/effort"})
         out.setdefault("status", "error")
@@ -3085,13 +3247,32 @@ def build_parser() -> argparse.ArgumentParser:
     # models
     p_models = sub.add_parser("models", help="List available Pi models and thinking support.")
     p_models.add_argument("--refresh", action="store_true", help="Bypass short-TTL cache and query `pi --list-models` live.")
+    p_models.add_argument("--repo", default=None, help="Resolve defaults for this repository.")
     p_models.set_defaults(func=cmd_models)
 
     # parse
     p_parse = sub.add_parser("parse", help="Parse raw `/pi-exec` arguments.")
     p_parse.add_argument("--raw", default="", help="Raw argument text following /pi-exec.")
     p_parse.add_argument("--refresh-models", action="store_true", help="Bypass model cache before parsing.")
+    p_parse.add_argument("--repo", default=None, help="Resolve defaults for this repository.")
     p_parse.set_defaults(func=cmd_parse)
+
+    p_config = sub.add_parser("config", help="Show, save, or reset plugin execution defaults.")
+    config_sub = p_config.add_subparsers(dest="config_action", required=True)
+    for action in ("show", "set", "reset"):
+        command = config_sub.add_parser(action)
+        command.add_argument("--repo", default=None, help="Use repository override instead of global defaults.")
+        if action in ("show", "set"):
+            command.add_argument("--refresh-models", action="store_true")
+        if action == "show":
+            command.add_argument("--json", action="store_true", help="Emit the complete JSON snapshot (also the default).")
+        elif action == "set":
+            command.add_argument("--provider", default=None)
+            command.add_argument("--model", default=None)
+            command.add_argument("--effort", default=None)
+        else:
+            command.add_argument("--all", action="store_true", help="Clear global defaults and every repository override.")
+        command.set_defaults(func=cmd_config)
 
     # start
     p_start = sub.add_parser("start", help="Start a new Pi CLI execution round.")

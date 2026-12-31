@@ -1512,7 +1512,60 @@
     .ft-idle { font-family: var(--font-ui); font-size: 11.5px; color: var(--text-dim); }
     .ft-stale { font-family: var(--font-ui); font-size: 11.5px; color: var(--warning); }
 
-    .bottom-right { display: flex; align-items: center; flex-shrink: 0; }
+    .bottom-right { display: flex; align-items: center; gap: 8px; min-width: 0; max-width: 100%; }
+    .config-pill { display: inline-flex; align-items: center; gap: 6px; min-width: 0; max-width: 280px; padding: 3px 7px; border: 1px solid var(--border); border-radius: 7px; background: var(--bg-panel); color: var(--text-muted); font: 10.5px var(--font-ui); cursor: pointer; }
+    .config-pill:hover { background: var(--bg-hover); color: var(--text); }
+    .config-pill-text { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+    .config-pill-source { flex-shrink: 0; padding: 1px 4px; border-radius: 3px; background: var(--bg-subtle); color: var(--text-dim); font-size: 10px; }
+    .config-pill.warn { color: var(--warning); border-color: var(--warning); background: var(--warning-bg); }
+    .settings-modal { margin: auto; width: min(520px, calc(100% - 24px)); max-height: calc(100dvh - 24px); padding: 0; border: 1px solid var(--border); border-radius: 12px; background: var(--bg-elevated); color: var(--text); box-shadow: var(--card-shadow); overflow: auto; }
+    .settings-modal::backdrop { background: rgba(8, 13, 23, .58); }
+    .settings-content { padding: 20px; min-width: 0; }
+    .settings-heading { display: flex; align-items: start; gap: 8px; }
+    .settings-heading-copy { flex: 1; min-width: 0; }
+    .settings-heading h2 { font-size: 16px; font-weight: 600; line-height: 1.4; }
+    .settings-heading p { margin-top: 6px; color: var(--text-muted); font-size: 12px; line-height: 1.6; }
+    .settings-heading-actions { display: flex; gap: 5px; align-items: center; }
+    .config-button { display: inline-flex; align-items: center; justify-content: center; min-height: 32px; padding: 5px 10px; border: 1px solid var(--border); border-radius: 6px; background: var(--bg-panel); color: var(--text); font: 12px var(--font-ui); cursor: pointer; white-space: nowrap; }
+    .config-button:hover:not(:disabled) { background: var(--bg-hover); }
+    .config-button:disabled, .config-effort:disabled { opacity: .5; cursor: default; }
+    .config-button.primary { background: var(--accent-bg); border-color: var(--accent); color: var(--accent); font-weight: 600; }
+    .config-button.subtle { border-color: transparent; background: transparent; color: var(--text-muted); }
+    .config-scope-tabs { display: flex; gap: 3px; margin: 20px 0 16px; padding: 3px; border: 1px solid var(--border-soft); border-radius: 8px; background: var(--bg-panel); }
+    .config-scope-tabs button { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; border-color: transparent; background: transparent; }
+    .config-scope-tabs button[aria-selected="true"] { background: var(--bg-elevated); border-color: var(--border); color: var(--accent); }
+    .config-scope-tabs .has-override::after { content: ''; width: 5px; height: 5px; flex-shrink: 0; margin-left: 5px; border-radius: 50%; background: var(--accent); }
+    .config-notice { margin-bottom: 12px; padding: 9px 10px; border: 1px solid var(--warning); border-radius: 6px; background: var(--warning-bg); color: var(--warning); font-size: 12px; line-height: 1.6; overflow-wrap: anywhere; }
+    .config-notice.danger { color: var(--danger); border-color: var(--danger); background: var(--danger-bg); }
+    .config-notice[hidden] { display: none; }
+    .config-fields { min-width: 0; padding: 0; border: none; }
+    .config-field { margin-bottom: 16px; }
+    .config-field label, .config-field-label { display: block; margin-bottom: 6px; font-size: 12px; font-weight: 600; }
+    .config-field select { width: 100%; min-width: 0; height: 36px; padding: 5px 8px; border: 1px solid var(--border); border-radius: 6px; background: var(--bg-panel); color: var(--text); font: 12px var(--font-ui); text-overflow: ellipsis; }
+    .config-capabilities { display: flex; flex-wrap: wrap; gap: 5px; margin-top: 7px; }
+    .config-capabilities span { padding: 1px 5px; border-radius: 4px; background: var(--bg-subtle); color: var(--text-muted); font-size: 10.5px; }
+    .config-efforts { display: grid; grid-template-columns: repeat(7, minmax(0, 1fr)); gap: 3px; }
+    .config-effort { min-width: 0; min-height: 43px; padding: 5px 1px; border: 1px solid var(--border); border-radius: 5px; background: var(--bg-panel); color: var(--text-muted); font: 11px var(--font-ui); cursor: pointer; }
+    .config-effort small { display: block; font-size: 9px; line-height: 1.5; }
+    .config-effort:hover:not(:disabled) { background: var(--bg-hover); }
+    .config-effort[aria-pressed="true"] { background: var(--accent-bg); color: var(--accent); border-color: var(--accent); }
+    .config-hint, .config-status { color: var(--text-muted); font-size: 11px; line-height: 1.6; margin-top: 7px; overflow-wrap: anywhere; }
+    .config-status:empty { display: none; }
+    .config-preview { margin-top: 18px; padding-top: 12px; border-top: 1px solid var(--border-soft); }
+    .config-preview span { display: block; color: var(--text-muted); font-size: 11px; }
+    .config-preview code { display: block; margin-top: 3px; font: 11.5px/1.6 var(--font-mono); overflow-wrap: anywhere; }
+    .config-actions { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px; margin-top: 16px; }
+    .config-actions-right { display: flex; gap: 6px; margin-left: auto; }
+    @media (max-width: 420px) {
+      .config-pill { flex: 1; max-width: none; }
+      .settings-modal { width: calc(100% - 16px); max-height: calc(100dvh - 16px); border-radius: 9px; }
+      .settings-content { padding: 14px; }
+      .settings-heading { flex-wrap: wrap; }
+      .settings-heading-copy { flex-basis: calc(100% - 40px); }
+      .settings-heading-actions { width: 100%; justify-content: flex-end; }
+      .config-scope-tabs { margin-top: 14px; }
+      .config-actions > .config-button { width: 100%; justify-content: flex-start; padding-left: 0; }
+    }
     .bottom-actions {
       display: inline-flex;
       align-items: center;
@@ -1698,6 +1751,7 @@
           <button class="seg-btn" data-view="files" id="filesTabBtn" role="tab" aria-selected="false"><svg width="11" height="11" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4.5 3v10M11.5 3v10M2.5 6h4M9.5 10h4M4.5 4v4"/></svg><span>改动</span><span id="filesCountBadge" class="files-count-badge"></span></button>
         </div>
         <div class="tb-tools">
+          <button id="settingsBtn" class="icon-btn tb-icon-only" title="配置 Pi 默认账号、模型与推理深度" aria-label="配置 Pi 默认账号、模型与推理深度"><svg width="12" height="12" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" aria-hidden="true"><path d="M2 4h3m4 0h5M2 12h7m4 0h1"/><circle cx="7" cy="4" r="2"/><circle cx="11" cy="12" r="2"/></svg></button>
           <button id="searchToggleBtn" class="icon-btn tb-icon-only tb-search" title="搜索对话内容 (Cmd/Ctrl+F)" aria-label="搜索对话内容"><svg width="11.5" height="11.5" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="7" cy="7" r="4.5"/><path d="M10.5 10.5 14 14"/></svg></button>
           <button id="autoFollowBtn" class="icon-btn on" title="新任务启动时自动切换仓库" aria-label="切换跨仓库自动跟随" aria-pressed="true"><svg width="11" height="11" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="8" cy="8" r="2"/><path d="M4.8 4.8a4.5 4.5 0 0 0 0 6.4M11.2 4.8a4.5 4.5 0 0 1 0 6.4"/></svg><span>跟随</span></button>
           <button id="refreshBtn" class="icon-btn tb-icon-only" title="立即刷新" aria-label="立即刷新"><svg width="11.5" height="11.5" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M13.5 8a5.5 5.5 0 1 1-1.3-3.55"/><path d="M13.5 2.5v2.8h-2.8"/></svg></button>
@@ -1730,6 +1784,7 @@
       <div class="bottom-glow-track" aria-hidden="true"><div id="bottomGlow" class="bottom-glow-fill"></div></div>
       <div class="bottom-left" id="bottomMeta"><span class="ft-idle">等待 /pi-exec 任务…</span></div>
       <div class="bottom-right">
+        <button id="configPillBtn" type="button" class="config-pill" title="配置 Pi 默认执行配置" aria-label="配置 Pi 默认执行配置"><span id="configPillText" class="config-pill-text">选择默认配置</span><span id="configPillSource" class="config-pill-source">默认</span></button>
         <div class="bottom-actions">
           <button id="versionBtn" type="button" class="ft-act-btn ft-act-ver version-btn" title="点击检查 GitHub Release 更新 · 右键切换自动升级" aria-label="检查更新">v__APP_VERSION__</button>
           <button id="cleanBtn" type="button" class="ft-act-btn" title="清理超过 7 天的 .jsonl 日志" aria-label="清理旧日志"><svg width="11" height="11" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 4.5h10M6 4.5V3a1 1 0 0 1 1-1h2a1 1 0 0 1 1 1v1.5M4.5 4.5l.6 8.2a1 1 0 0 0 1 .9h3.8a1 1 0 0 0 1-.9l.6-8.2"/></svg><span>清理</span></button>
@@ -1756,6 +1811,25 @@
       </div>
     </div>
   </div>
+  <dialog id="settingsModal" class="settings-modal" aria-labelledby="settingsTitle" aria-describedby="settingsSubtitle">
+    <section class="settings-content">
+      <header class="settings-heading">
+        <div class="settings-heading-copy"><h2 id="settingsTitle">Pi 默认执行配置</h2><p id="settingsSubtitle">仅选择 Pi 已配置好的账号与模型，不修改 Pi 配置</p></div>
+        <div class="settings-heading-actions"><button id="settingsRefreshBtn" class="config-button" type="button">刷新模型</button><button id="settingsCloseBtn" class="config-button subtle" type="button" aria-label="关闭设置" title="关闭设置 (Esc)"><svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" aria-hidden="true"><path d="m4 4 8 8M12 4l-8 8"/></svg></button></div>
+      </header>
+      <div class="config-scope-tabs" role="tablist" aria-label="配置作用域"><button id="configGlobalTab" class="config-button" type="button" role="tab" aria-selected="true" aria-controls="configFields">全局默认</button><button id="configRepoTab" class="config-button" type="button" role="tab" aria-selected="false" aria-controls="configFields">当前仓库</button></div>
+      <p id="configEnvNotice" class="config-notice" hidden></p>
+      <p id="configWarning" class="config-notice danger" role="alert" hidden></p>
+      <fieldset id="configFields" class="config-fields" disabled>
+        <div class="config-field"><label for="configProvider">账号（Provider）</label><select id="configProvider"></select></div>
+        <div class="config-field"><label for="configModel">模型（Model）</label><select id="configModel" aria-describedby="configCapabilities"></select><div id="configCapabilities" class="config-capabilities"></div></div>
+        <div class="config-field"><span id="configEffortLabel" class="config-field-label">推理深度（Effort）</span><div id="configEfforts" class="config-efforts" role="group" aria-labelledby="configEffortLabel" aria-describedby="configEffortHint"></div><p id="configEffortHint" class="config-hint"></p></div>
+      </fieldset>
+      <p id="configStatus" class="config-status" role="status" aria-live="polite"></p>
+      <div class="config-preview"><span>保存配置预览</span><code id="configPreview">正在读取配置…</code></div>
+      <footer class="config-actions"><button id="configResetBtn" class="config-button subtle" type="button">恢复跟随 Pi 默认</button><div class="config-actions-right"><button id="configCancelBtn" class="config-button" type="button">取消</button><button id="configSaveBtn" class="config-button primary" type="button">保存配置</button></div></footer>
+    </section>
+  </dialog>
   <div id="toast" class="toast" role="status" aria-live="polite"></div>
   <script>/*__APP_BUNDLE__*/</script>
 </body>

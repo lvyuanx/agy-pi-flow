@@ -108,12 +108,152 @@ function harness() {
   let timer = 0;
   const context = vm.createContext({App, document, URL, console, Date, HTMLElement: Element, HTMLDetailsElement: Element, HTMLInputElement: Element, HTMLTextAreaElement: Element, Node: {ELEMENT_NODE: 1, TEXT_NODE: 3}, navigator: {clipboard: {writeText: async () => {}}},
     window: {getSelection: document.getSelection, requestAnimationFrame: fn => fn(), setTimeout(fn) {timers.set(++timer, fn); return timer;}, clearTimeout(id) {timers.delete(id);}}});
-  vm.runInContext(js + `\nglobalThis.api = {renderMarkdown, renderInlineMarkdown, highlightCodeLine, sanitizeHref, parseFileLinkTarget, encodeFileUri, renderStep, renderChat, renderChrome, renderRoundNav, wireProseInteractions, pollOnce, applySearchHighlights, openSearch, closeSearch, stepSearch, checkPluginUpdate, installPluginUpdate, toggleAutoUpdate, renderUpdateBanner, init, applyPayload, app, el,
+  vm.runInContext(js + `\nglobalThis.api = {renderMarkdown, renderInlineMarkdown, highlightCodeLine, sanitizeHref, parseFileLinkTarget, encodeFileUri, renderStep, renderChat, renderChrome, renderRoundNav, wireProseInteractions, pollOnce, applySearchHighlights, openSearch, closeSearch, stepSearch, checkPluginUpdate, installPluginUpdate, toggleAutoUpdate, renderUpdateBanner, renderConfigPill, openConfigModal, loadConfig, saveConfig, closeConfigModal, init, applyPayload, app, el,
     select(repo, slug, follow = false) {currentRepo = repo; currentSlug = slug; autoFollow = follow;},
     setSearch(q) {searchQuery = q; el.searchInput.value = q;},
     state() {return {currentRepo, currentSlug, currentConversationId, autoFollow, initTimer, currentPayload, pollSeq, lastSuccessAt, searchOpen, searchQuery, searchHits, searchIndex, unreadTasks: [...unreadTasks], updateInfo, autoUpdateEnabled};}};`, context);
   return {api: context.api, context, requests, links, elements, timers};
 }
+const configFixture = (source = 'global') => ({ok: true,
+  providers: [{id: 'a', label: 'Account A', model_count: 2}, {id: 'b', label: 'Account B', model_count: 1}],
+  models: [{provider: 'a', model: 'smart', full_id: 'a/smart', thinking: true, thinking_level_map: {minimal: 'low'}},
+    {provider: 'a', model: 'plain', full_id: 'a/plain', thinking: false}, {provider: 'b', model: 'other', full_id: 'b/other', thinking: true}],
+  global_config: {provider: 'a', model: 'smart', effort: 'medium'}, repo_config: null,
+  pi_default: {provider: 'a', model: 'smart'}, env_override: {},
+  effective: {provider: 'a', model: 'smart', full_id: 'a/smart', effort: 'medium', source, valid: true}});
+const settle = () => new Promise(resolve => setImmediate(resolve));
+
+test('config pill renders every source and preserves only matching stale warnings', async () => {
+  const {api, requests} = harness(); api.select('/repo', 'task');
+  for (const [source, label] of Object.entries({repo: '本仓', global: '全局', pi_settings: 'Pi默认', env: 'Env'})) {
+    api.renderConfigPill({...configFixture().effective, source});
+    assert.equal(api.el.configPillSource.textContent, label);
+    assert.equal(api.el.configPillText.textContent, 'a/smart · medium');
+  }
+  api.openConfigModal();
+  const snap = configFixture(); snap.effective.valid = false; snap.effective.warning = 'Unavailable';
+  requests[0].resolve({structuredContent: snap}); await settle();
+  api.renderConfigPill({...snap.effective, valid: undefined, warning: undefined});
+  assert.ok(api.el.configPillBtn.classList.contains('warn'));
+  assert.match(api.el.configPillBtn.title, /Unavailable/);
+  api.renderConfigPill({...snap.effective, effort: 'low', valid: undefined, warning: undefined});
+  assert.equal(api.el.configPillBtn.classList.contains('warn'), false);
+});
+
+test('settings open, provider filtering, off lock, mapping and refresh use real handlers', async () => {
+  const {api, requests} = harness(); api.select('/repo', 'task');
+  api.el.settingsBtn.listeners.click();
+  assert.ok(api.el.settingsModal.open);
+  assert.equal(requests[0].args.name, 'get_pi_config');
+  assert.equal(requests[0].args.arguments.repo, '/repo');
+  requests[0].resolve({structuredContent: configFixture()}); await settle();
+  assert.deepEqual(api.el.configModel.children.map(x => x.value), ['smart', 'plain']);
+  api.el.configEfforts.children.find(x => x.dataset.effort === 'minimal').listeners.click();
+  assert.match(api.el.configEffortHint.textContent, /minimal.*low/);
+  api.el.configModel.value = 'plain'; api.el.configModel.listeners.change();
+  assert.equal(api.el.configPreview.textContent, 'a/plain:off');
+  assert.equal(api.el.configEfforts.children.filter(x => x.disabled).length, 6);
+  api.el.configProvider.value = 'b'; api.el.configProvider.listeners.change();
+  assert.deepEqual(api.el.configModel.children.map(x => x.value), ['other']);
+  assert.equal(api.el.configPreview.textContent, 'b/other:minimal');
+  api.el.settingsRefreshBtn.listeners.click();
+  assert.equal(requests[1].args.arguments.refresh_models, true);
+  requests[1].resolve({structuredContent: configFixture()}); await settle();
+  api.el.settingsModal.listeners.cancel({preventDefault() {}});
+  assert.equal(api.el.settingsModal.open, false);
+});
+
+test('global and repo save/reset update pill and failures remain editable', async () => {
+  const {api, requests} = harness(); api.select('/repo', 'task');
+  for (const scope of ['global', 'repo']) {
+    for (const action of ['set', 'reset']) {
+      api.openConfigModal();
+      const initial = configFixture();
+      if (scope === 'repo') initial.repo_config = {...initial.global_config};
+      requests.at(-1).resolve({structuredContent: initial}); await settle();
+      api.el.configGlobalTab.listeners.click();
+      if (scope === 'repo') api.el.configRepoTab.listeners.click();
+      const pending = api.saveConfig(action);
+      const request = requests.at(-1);
+      assert.equal(request.args.name, 'save_pi_config');
+      assert.equal(request.args.arguments.scope, scope);
+      assert.equal(request.args.arguments.action, action);
+      assert.equal(request.args.arguments.repo, '/repo');
+      if (action === 'set') assert.equal(request.args.arguments.model, 'smart');
+      else assert.equal(request.args.arguments.model, undefined);
+      const snapshot = configFixture(action === 'reset' ? 'pi_settings' : scope);
+      request.resolve({structuredContent: snapshot}); await pending;
+      assert.equal(api.el.settingsModal.open, false);
+      assert.equal(api.el.configPillSource.textContent, action === 'reset' ? 'Pi默认' : scope === 'repo' ? '本仓' : '全局');
+    }
+  }
+  api.openConfigModal(); requests.at(-1).resolve({structuredContent: configFixture()}); await settle();
+  const pending = api.saveConfig('set'); requests.at(-1).resolve({isError: true, structuredContent: {ok: false, error: 'Invalid model'}}); await pending;
+  assert.ok(api.el.settingsModal.open);
+  assert.equal(api.el.configSaveBtn.disabled, false);
+  assert.match(api.el.configStatus.textContent, /Invalid model/);
+});
+
+test('config scope follows repo overrides once and preserves manual scope on refresh', async () => {
+  const {api, requests} = harness(); api.select('/repo', 'task');
+  api.applyPayload(payload('task', {exec_config: {...configFixture().effective, has_repo_override: true}}));
+  api.openConfigModal();
+  assert.equal(api.el.configRepoTab.getAttribute('aria-selected'), 'true');
+  const snapshot = configFixture('repo'); snapshot.repo_config = {...snapshot.global_config};
+  requests.at(-1).resolve({structuredContent: snapshot}); await settle();
+  api.el.configGlobalTab.listeners.click();
+  const pending = api.loadConfig(true); requests.at(-1).resolve({structuredContent: snapshot}); await pending;
+  assert.equal(api.el.configGlobalTab.getAttribute('aria-selected'), 'true');
+  api.closeConfigModal();
+  api.applyPayload(payload('task', {exec_config: configFixture().effective}));
+  api.openConfigModal();
+  assert.equal(api.el.configGlobalTab.getAttribute('aria-selected'), 'true');
+  requests.at(-1).resolve({structuredContent: snapshot}); await settle();
+  assert.equal(api.el.configRepoTab.getAttribute('aria-selected'), 'true');
+});
+
+test('thinking effort restores after forced off but respects deliberately chosen off', async () => {
+  const {api, requests} = harness();
+  api.openConfigModal(); requests[0].resolve({structuredContent: configFixture()}); await settle();
+  api.el.configModel.value = 'plain'; api.el.configModel.listeners.change();
+  api.el.configModel.value = 'smart'; api.el.configModel.listeners.change();
+  assert.equal(api.el.configPreview.textContent, 'a/smart:medium');
+  api.el.configEfforts.children.find(x => x.dataset.effort === 'off').listeners.click();
+  assert.equal(api.el.configPreview.textContent, 'a/smart:off');
+  api.el.configModel.listeners.change();
+  assert.equal(api.el.configPreview.textContent, 'a/smart:off');
+});
+
+test('empty scopes disable reset, show inheritance, resolve model provider and expose env details', async () => {
+  const {api, requests} = harness(); api.select('/repo', 'task');
+  const snapshot = configFixture(); snapshot.global_config = null;
+  snapshot.pi_default = {model: 'other'};
+  snapshot.env_override = {model: 'b/other', effort: 'high'};
+  api.openConfigModal(); requests[0].resolve({structuredContent: snapshot}); await settle();
+  assert.equal(api.el.configProvider.value, 'b');
+  assert.equal(api.el.configModel.value, 'other');
+  assert.equal(api.el.configResetBtn.disabled, true);
+  assert.match(api.el.configEnvNotice.textContent, /PI_EXEC_DEFAULT_MODEL=b\/other/);
+  assert.match(api.el.configEnvNotice.textContent, /PI_EXEC_DEFAULT_EFFORT=high/);
+  api.el.configRepoTab.listeners.click();
+  assert.equal(api.el.configResetBtn.disabled, true);
+  assert.match(api.el.configStatus.textContent, /继承Pi默认/);
+  const count = requests.length; await api.saveConfig('reset'); assert.equal(requests.length, count);
+  snapshot.global_config = {provider: 'a', model: 'smart', effort: 'medium'};
+  const pending = api.loadConfig(true); requests.at(-1).resolve({structuredContent: snapshot}); await pending;
+  assert.match(api.el.configStatus.textContent, /继承全局默认/);
+});
+
+test('missing repo disables scope and closed dialog ignores delayed response', async () => {
+  const {api, requests} = harness();
+  api.openConfigModal();
+  assert.equal(api.el.configRepoTab.disabled, true);
+  api.closeConfigModal();
+  requests[0].resolve({structuredContent: configFixture()}); await settle();
+  assert.equal(api.el.settingsModal.open, false);
+  assert.equal(api.el.configProvider.children.length, 0);
+});
+
 const round = overrides => ({round: 1, status: 'ok', running: false, brief_title: 'Task', brief_summary: '', brief_full: '', model_display: 'PI', steps: [], messages_count: 0,
   turns_total: 1, tool_calls_count: 0, final_markdown: '', usage: {input: 1, output: 2, cacheRead: 3, cacheWrite: 0, cost: 0, totalTokens: 6}, ...overrides});
 const payload = (slug, extra = {}) => ({repo: '/repo', slug, state: {status: 'ok'}, rounds: [], ...extra});

@@ -598,6 +598,80 @@ class RoutingTests(unittest.TestCase):
                 self.assertEqual(spec["inputSchema"]["properties"]["conversation_id"]["type"], "string")
 
 
+class ConfigurationTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.root = Path(self.tmp.name)
+        env = patch.dict(os.environ, {"AGY_PI_FLOW_CONFIG": str(self.root / "config.json"),
+            "HOME": str(self.root), "XDG_CACHE_HOME": str(self.root / "cache")})
+        env.start()
+        self.addCleanup(env.stop)
+        self.core = server._get_pi_exec()
+        self.catalog = [{"provider": "demo", "provider_name": "Demo account", "model": "reasoner",
+            "full_id": "demo/reasoner", "thinking": True},
+            {"provider": "demo", "provider_name": "Demo account", "model": "plain",
+            "full_id": "demo/plain", "thinking": False}]
+        mocked = patch.object(self.core, "fetch_available_models", return_value=(self.catalog, "test", None))
+        mocked.start()
+        self.addCleanup(mocked.stop)
+        for key in ("PI_EXEC_DEFAULT_MODEL", "PI_EXEC_DEFAULT_EFFORT"):
+            os.environ.pop(key, None)
+
+    def test_get_save_reset_and_invalid_settings(self):
+        initial = server.tool_get_pi_config({})["structuredContent"]
+        self.assertIn("providers", initial)
+        self.assertIn("effective", initial)
+        saved = server.tool_save_pi_config({"scope": "global", "provider": "demo", "model": "reasoner", "effort": "high"})
+        self.assertNotIn("isError", saved)
+        self.assertEqual(saved["structuredContent"]["effective"]["source"], "global")
+        repo = str(self.root / "repo")
+        saved = server.tool_save_pi_config({"scope": "repo", "repo": repo, "provider": "demo", "model": "plain", "effort": "off"})
+        self.assertEqual(saved["structuredContent"]["effective"]["source"], "repo")
+        invalid = server.tool_save_pi_config({"scope": "repo", "repo": repo, "provider": "demo", "model": "missing"})
+        self.assertTrue(invalid["isError"])
+        self.assertFalse(invalid["structuredContent"]["ok"])
+        self.assertTrue(invalid["structuredContent"]["error"])
+        reset = server.tool_save_pi_config({"scope": "repo", "repo": repo, "action": "reset"})
+        self.assertEqual(reset["structuredContent"]["effective"]["source"], "global")
+        self.assertTrue(server.tool_save_pi_config({"scope": "all", "action": "reset"})["isError"])
+        self.assertTrue(server.tool_save_pi_config({"scope": "repo"})["isError"])
+
+    def test_reset_skips_catalog_fetch_before_update(self):
+        events = []
+        with patch.object(self.core, "fetch_available_models", side_effect=lambda: events.append("fetch")), \
+                patch.object(self.core, "update_plugin_config", side_effect=lambda **kw: events.append(("update", kw["catalog"])) or {"ok": True}), \
+                patch.object(self.core, "build_config_snapshot", side_effect=lambda **kw: events.append("snapshot") or {"ok": True}):
+            result = server.tool_save_pi_config({"scope": "global", "action": "reset"})
+        self.assertNotIn("isError", result)
+        self.assertEqual(events, [("update", []), "snapshot"])
+
+    def test_poll_config_never_discovers_models_or_launches_process(self):
+        self.core.update_plugin_config(scope="global", action="set", catalog=self.catalog,
+            provider="demo", model="reasoner", effort="low")
+        with patch.object(self.core, "fetch_available_models", side_effect=AssertionError("poll discovered models")), \
+                patch("subprocess.run", side_effect=AssertionError("poll launched a process")), \
+                patch("subprocess.Popen", side_effect=AssertionError("poll launched a process")):
+            for repo in (None, str(self.root)):
+                payload = server.tool_poll_pi_progress({"repo": repo, "auto_follow_latest": False})["structuredContent"]
+                self.assertEqual(payload["exec_config"]["full_id"], "demo/reasoner")
+                self.assertEqual(payload["exec_config"]["source"], "global")
+
+    def test_dynamic_loader_reloads_same_size_same_second_source(self):
+        script = self.root / "skills/pi-exec/scripts/pi_exec.py"
+        script.parent.mkdir(parents=True)
+        script.write_text("VALUE = 1\n", encoding="utf-8")
+        with patch.object(server._core, "PLUGIN_ROOT", self.root), patch.object(server._core, "_PI_EXEC_CACHE", None), patch.dict(sys.modules):
+            first = server._get_pi_exec()
+            self.assertIs(first, server._get_pi_exec())
+            stat = script.stat()
+            script.write_text("VALUE = 2\n", encoding="utf-8")
+            os.utime(script, ns=(stat.st_atime_ns, stat.st_mtime_ns + 1))
+            second = server._get_pi_exec()
+            self.assertIsNot(first, second)
+            self.assertEqual(second.VALUE, 2)
+
+
 class MCPStdioTests(unittest.TestCase):
     def test_initialize_list_and_read_built_board(self):
         requests = [
@@ -616,10 +690,10 @@ class MCPStdioTests(unittest.TestCase):
         self.assertTrue(all("error" not in reply for reply in replies))
         self.assertEqual(replies[0]["result"]["serverInfo"]["name"], "agy-pi-flow")
         tools = replies[1]["result"]["tools"]
-        self.assertEqual(len(tools), 7)
+        self.assertEqual(len(tools), 9)
         self.assertEqual(
             {tool["name"] for tool in tools if tool.get("_meta", {}).get("ui", {}).get("visibility") == ["app"]},
-            {"poll_pi_progress", "list_pi_tasks", "clean_pi_logs", "get_tool_detail", "check_plugin_update", "install_plugin_update"},
+            {"poll_pi_progress", "list_pi_tasks", "clean_pi_logs", "get_tool_detail", "check_plugin_update", "install_plugin_update", "get_pi_config", "save_pi_config"},
         )
         resource = replies[2]["result"]["contents"][0]
         self.assertEqual(resource["uri"], server.APP_URI)

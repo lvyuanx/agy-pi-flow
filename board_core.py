@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import copy
 import difflib
+import importlib.util
 import json
 import os
 import re
@@ -37,6 +38,36 @@ WRITE_TOOLS = {"write", "edit", "multi_edit", "apply_patch"}
 
 # In-memory cache: (path_str, mtime_ns, size) -> parsed round steps & texts
 _JSONL_CACHE: dict[tuple[str, int, int], dict[str, Any]] = {}
+_PI_EXEC_CACHE: tuple[tuple[str, int, int], Any] | None = None
+
+
+def _get_pi_exec():
+    """Load the shipped CLI core lazily, reloading it when an update replaces it."""
+    global _PI_EXEC_CACHE
+    path = PLUGIN_ROOT / "skills" / "pi-exec" / "scripts" / "pi_exec.py"
+    stat = path.stat()
+    signature = (str(path), stat.st_mtime_ns, stat.st_size)
+    if _PI_EXEC_CACHE is None or _PI_EXEC_CACHE[0] != signature:
+        name = "_agy_pi_exec_config"
+        spec = importlib.util.spec_from_file_location(name, path)
+        if spec is None:
+            raise RuntimeError("Cannot load Pi execution configuration")
+        module = importlib.util.module_from_spec(spec)
+        # Execute source directly: timestamp-based pyc can lag same-second updates.
+        code = compile(path.read_bytes(), str(path), "exec")
+        previous = sys.modules.get(name)
+        sys.modules[name] = module
+        try:
+            exec(code, module.__dict__)
+        except Exception:
+            if previous is None:
+                sys.modules.pop(name, None)
+            else:
+                sys.modules[name] = previous
+            raise
+        _PI_EXEC_CACHE = (signature, module)
+    return _PI_EXEC_CACHE[1]
+
 
 
 def _cache_root() -> Path:
@@ -1121,8 +1152,10 @@ def _build_monitor_payload(
 
     switched_repo = bool(following and repo_arg and repo and
                          str(Path(repo_arg).expanduser().resolve()) != str(repo))
+    exec_config = _get_pi_exec().get_effective_config_fast(str(repo) if repo else None)
     if repo is None or unresolved_conversation:
         return {
+            "exec_config": exec_config,
             "has_data": False,
             "repo": str(repo) if repo else None,
             "slug": slug_arg,
@@ -1141,6 +1174,7 @@ def _build_monitor_payload(
     state, rounds = _build_chat_rounds(repo, slug)
     tasks_summary = _collect_tasks(repo)
     return {
+        "exec_config": exec_config,
         "has_data": bool(rounds) or tasks_summary["tasks_count"] > 0,
         "repo": str(repo),
         "slug": (state or {}).get("slug") or slug,
@@ -1319,7 +1353,67 @@ def tool_install_plugin_update(
     return {"content": [{"type": "text", "text": txt}], "structuredContent": res}
 
 
+def _config_result(payload: dict[str, Any]) -> dict[str, Any]:
+    result = {"content": [], "structuredContent": payload}
+    if payload.get("ok") is False:
+        result["isError"] = True
+        result["content"] = [{"type": "text", "text": str(payload.get("error") or "配置更新失败")}]
+    return result
+
+
+def tool_get_pi_config(args: dict[str, Any]) -> dict[str, Any]:
+    try:
+        repo = args.get("repo") or None
+        if repo is not None and not isinstance(repo, str):
+            raise ValueError("repo must be a path string")
+        return _config_result(_get_pi_exec().build_config_snapshot(
+            repo=repo, refresh_models=args.get("refresh_models") is True))
+    except (ValueError, OSError) as exc:
+        return _config_result({"ok": False, "error": str(exc)})
+
+
+def tool_save_pi_config(args: dict[str, Any]) -> dict[str, Any]:
+    try:
+        scope, action = args.get("scope"), args.get("action", "set")
+        if scope not in ("global", "repo") or action not in ("set", "reset"):
+            raise ValueError("scope must be global/repo and action must be set/reset")
+        for key in ("repo", "provider", "model", "effort"):
+            if args.get(key) is not None and not isinstance(args[key], str):
+                raise ValueError(f"{key} must be a string")
+        repo = args.get("repo") or None
+        if scope == "repo" and not repo:
+            raise ValueError("保存当前仓库配置需要 repo 路径")
+        core = _get_pi_exec()
+        catalog = core.fetch_available_models()[0] if action == "set" else []
+        result = core.update_plugin_config(scope=scope, action=action, catalog=catalog,
+            repo=repo, provider=args.get("provider"), model=args.get("model"), effort=args.get("effort"))
+        if isinstance(result, dict) and result.get("ok") is False:
+            return _config_result(result)
+        return _config_result(core.build_config_snapshot(repo=repo))
+    except (ValueError, OSError) as exc:
+        return _config_result({"ok": False, "error": str(exc)})
+
+
 TOOLS_SPEC: list[dict[str, Any]] = [
+    {
+        "name": "get_pi_config",
+        "title": "Get Pi Configuration",
+        "description": "App-only default provider, model and effort settings snapshot.",
+        "inputSchema": {"type": "object", "properties": {
+            "repo": {"type": "string"}, "refresh_models": {"type": "boolean"}}},
+        "_meta": {"ui": {"visibility": ["app"]}},
+    },
+    {
+        "name": "save_pi_config",
+        "title": "Save Pi Configuration",
+        "description": "App-only save or reset plugin execution defaults without changing Pi settings.",
+        "inputSchema": {"type": "object", "required": ["scope"], "properties": {
+            "scope": {"type": "string", "enum": ["global", "repo"]},
+            "action": {"type": "string", "enum": ["set", "reset"]},
+            "repo": {"type": "string"}, "provider": {"type": "string"},
+            "model": {"type": "string"}, "effort": {"type": "string"}}},
+        "_meta": {"ui": {"visibility": ["app"]}},
+    },
     {
         "name": "open_pi_board",
         "title": "Agy Pi Flow",
@@ -1420,6 +1514,8 @@ TOOLS_SPEC: list[dict[str, Any]] = [
 ]
 
 TOOL_HANDLERS = {
+    "get_pi_config": tool_get_pi_config,
+    "save_pi_config": tool_save_pi_config,
     "open_pi_board": tool_open_pi_board,
     "poll_pi_progress": tool_poll_pi_progress,
     "list_pi_tasks": tool_list_pi_tasks,

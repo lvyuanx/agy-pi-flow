@@ -21,7 +21,7 @@ description: >-
 - **严禁 Antigravity 亲自改代码或接手排错**：即使 Pi 执行失败、测试报错或未达验收标准，也必须基于失败证据（`.last.md`、紧凑 JSON 摘要中的 `diff_stat` / `files_changed` / `head_changed`）调整下一轮简报，继续通过 `resume` 指导 Pi 返工，直至验收通过或遇到真实阻塞。
 
 ### 2. 严格锁定模型与目录
-- **默认锁定**：优先读取环境变量 `PI_EXEC_DEFAULT_MODEL` / `PI_EXEC_DEFAULT_EFFORT`；未设置时优先锁定本机已配置的 Pi 默认模型（`~/.pi/agent/settings.json` 中的 `defaultModel` 或可用列表首项）与 `low`（不支持 thinking 的模型自动用 `off`）。
+- **默认锁定**：模型优先级为单次显式参数 → `PI_EXEC_DEFAULT_MODEL` → 当前仓库覆盖 → 插件全局默认 → Pi `settings.json` 的 `defaultProvider/defaultModel` → 目录首个 thinking 模型（否则首项）。强度优先级为显式参数 → `PI_EXEC_DEFAULT_EFFORT` → 生效配置层 effort → `low`；非 thinking 模型默认 `off`。保存的仓库/全局模型失效时返回退出码 `2`、`stale_config: true`，须通过看板设置或 `config set/reset` 修正，不得静默换模型。插件配置独立保存于 `${XDG_CONFIG_HOME:-~/.config}/agy-pi-flow/config.json`（`AGY_PI_FLOW_CONFIG` 可覆盖），不得修改 Pi 原生配置或读取/输出凭据。
 - **支持 4 种调用形式**：
   1. `/pi-exec`：使用默认模型 + 默认强度，执行当前对话中最新已确认且尚未完成的计划。
   2. `/pi-exec <model> [effort]`（或仅 `/pi-exec <effort>`）：覆盖本次模型/思考强度，执行当前对话中最新已确认且尚未完成的计划。
@@ -33,7 +33,7 @@ description: >-
   - 模糊模型名（忽略大小写、连字符与空格）
   - Pi 全部 7 档思考强度与中文别名：`off`（`关闭`）、`minimal`（`极低`）、`low`（`轻度`）、`medium`（`中度`）、`high`（`高度`）、`xhigh`（`极高`）、`max`（`最大`）。
 - **执行前校验 & 执行后核验**：
-  - 派发前必须通过 `pi_exec.py parse`（内置 5 分钟模型缓存，随 `~/.pi/agent/models.json` 变更自动失效；`models --refresh` 强制刷新）确认模型与思考强度有效；未知模型或非法强度直接返回退出码 `2`，须向用户展示可用模型列表，不得擅自替换。
+  - 派发前必须通过 `pi_exec.py parse`（内置 5 分钟模型缓存，随 `~/.pi/agent/` 下 `models.json` / `auth.json` / `settings.json` 任一变更自动失效；`models --refresh` 强制刷新）确认模型与思考强度有效；未知模型或非法强度直接返回退出码 `2`，须向用户展示可用模型列表，不得擅自替换。
   - 执行后必须确认返回摘要中 `model_confirmed: true`。
   - **配额/限流拦截（退出码 `4` / `status: "fallback"`）**：立即停止，向用户汇报限流/配额阻塞与报错详情，**严禁擅自更换模型或降级**。
   - **模型/强度漂移拦截（退出码 `5` / `status: "model_mismatch"`）**：立即停止，向用户汇报期望值与实际生效值（或无 assistant 回合异常），**严禁继续盲目派发或擅自换模型**。
@@ -72,9 +72,9 @@ PI_EXEC="$(command -v pi-exec || echo "python3 $HOME/.gemini/config/plugins/agy-
 ```
 
 ### Step 1：解析参数、锁定模型与目标仓库
-1. 若 `/pi-exec` 后带有用户参数，先同步运行解析校验：
+1. 先确定目标仓库绝对路径 `<repo>`，同步运行解析校验（无参数 `/pi-exec` 也运行 `parse --repo "<repo>" --raw ""`，取得最终生效的本仓/全局默认配置并写入简报）：
    ```bash
-   $PI_EXEC parse --raw "<用户原始参数>"
+   $PI_EXEC parse --repo "<repo>" --raw "<用户原始参数>"
    ```
    - 若返回退出码 `2`（`ok: false`），向用户展示错误原因和返回的可用模型/合法强度列表并停止等待确认。
    - 查询本机可用模型可运行 `$PI_EXEC models`（加 `--refresh` 强制跳过缓存实时刷新）。
@@ -133,8 +133,12 @@ $PI_EXEC start \
 
 ## 三、脚本子命令与退出码速查
 
-- `models [--refresh]`：列出可用模型（5 分钟本地缓存，随 `models.json` 变更自动失效）。
-- `parse --raw "<参数>" [--refresh-models]`：解析并校验调用参数。
+- `models [--repo "<repo>"] [--refresh]`：列出可用模型与指定仓库的默认配置（5 分钟本地缓存，`models.json` / `auth.json` / `settings.json` 任一变更自动失效）。
+- `parse --repo "<repo>" --raw "<参数>" [--refresh-models]`：解析并校验调用参数，应用本仓覆盖。
+- `config show [--repo "<repo>"] [--json] [--refresh-models]`：查看完整配置、来源、模型能力与失效告警。
+- `config set [--repo "<repo>"] [--provider <账号>] [--model <模型>] [--effort <强度>] [--refresh-models]`：保存全局或本仓默认；支持 `--model provider/model:medium` 与 `--effort 高度`，缺失字段自动补全。
+- `config reset [--repo "<repo>"] [--all]`：恢复全局跟随 Pi、清除本仓覆盖，或清除全部覆盖。`--repo` 与 `--all` 不可同时使用。
+- 看板顶栏设置按钮和底栏配置胶囊提供相同的全局/仓库配置操作；配置工具仅 App 可见，轮询不运行 `pi --list-models`。
 - `start --repo <dir> --brief-file <md> [--slug <slug>] [--conversation-id <id>] [--provider <p>] [--model <m>] [--effort <e>] [--sandbox workspace-write|read-only] [--tools <list>] [--approve|--no-approve] [--no-mcp] [--session-id <id>] [--session-dir <dir>] [--timeout <sec>] [--idle-timeout <sec>] [--max-turns <N>] [--max-cost <USD>] [--quiet]`
 - `resume --repo <dir> --brief-file <md> [--slug <slug>] [--conversation-id <id>] [--session-id <id>|--last] [--no-mcp|--with-mcp] ...`
 - `tail [--repo <dir>] [--slug <slug>] [-f|--follow] [-n <lines>]`：查看或实时跟踪进度（不传 `--repo` 自动跟踪最近一次运行并在切换仓库时自动跟进）。

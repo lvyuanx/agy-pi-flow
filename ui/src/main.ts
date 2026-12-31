@@ -97,7 +97,26 @@ interface ActiveRunRow {
   conversation_id?: string | null; updated_at?: string | null;
 }
 
+interface ExecConfig {
+  provider?: string | null; model?: string | null; full_id?: string | null; effort?: string;
+  source?: string; valid?: boolean; warning?: string | null; stale_config?: boolean;
+  has_global?: boolean; has_repo_override?: boolean; env_overridden?: boolean;
+}
+interface ConfigModel {
+  provider: string; model: string; full_id: string; name?: string; context?: string | number;
+  max_out?: string | number; thinking?: boolean; images?: boolean; thinking_level_map?: Record<string, string> | null;
+}
+interface ConfigSnapshot {
+  ok?: boolean; error?: string; repo?: string | null; config_path?: string;
+  global_config?: ExecConfig | null; repo_config?: ExecConfig | null;
+  repo_overrides?: Record<string, ExecConfig>; env_override?: Record<string, unknown> | boolean;
+  pi_default?: ExecConfig; effective: ExecConfig;
+  providers: {id: string; label: string; model_count: number; thinking_count?: number; is_pi_default?: boolean}[];
+  models: ConfigModel[]; valid_efforts?: string[]; catalog_source?: string; catalog_note?: string | null;
+}
+
 interface MonitorPayload {
+  exec_config?: ExecConfig;
   task_usage?: Usage;
   repo_usage?: Usage;
   context?: {used: number; capacity: number | null; percent: number | null} | null;
@@ -222,6 +241,28 @@ const el = {
   versionBtn: document.getElementById('versionBtn') as HTMLButtonElement,
   cleanBtn: document.getElementById('cleanBtn') as HTMLButtonElement,
   sendBtn: document.getElementById('sendBtn') as HTMLButtonElement,
+  settingsBtn: document.getElementById('settingsBtn') as HTMLButtonElement,
+  configPillBtn: document.getElementById('configPillBtn') as HTMLButtonElement,
+  configPillText: document.getElementById('configPillText')!,
+  configPillSource: document.getElementById('configPillSource')!,
+  settingsModal: document.getElementById('settingsModal') as HTMLDialogElement,
+  settingsCloseBtn: document.getElementById('settingsCloseBtn') as HTMLButtonElement,
+  settingsRefreshBtn: document.getElementById('settingsRefreshBtn') as HTMLButtonElement,
+  configGlobalTab: document.getElementById('configGlobalTab') as HTMLButtonElement,
+  configRepoTab: document.getElementById('configRepoTab') as HTMLButtonElement,
+  configEnvNotice: document.getElementById('configEnvNotice')!,
+  configWarning: document.getElementById('configWarning')!,
+  configStatus: document.getElementById('configStatus')!,
+  configFields: document.getElementById('configFields') as HTMLFieldSetElement,
+  configProvider: document.getElementById('configProvider') as HTMLSelectElement,
+  configModel: document.getElementById('configModel') as HTMLSelectElement,
+  configCapabilities: document.getElementById('configCapabilities')!,
+  configEfforts: document.getElementById('configEfforts')!,
+  configEffortHint: document.getElementById('configEffortHint')!,
+  configPreview: document.getElementById('configPreview')!,
+  configResetBtn: document.getElementById('configResetBtn') as HTMLButtonElement,
+  configCancelBtn: document.getElementById('configCancelBtn') as HTMLButtonElement,
+  configSaveBtn: document.getElementById('configSaveBtn') as HTMLButtonElement,
   toast: document.getElementById('toast')!,
 };
 
@@ -1909,6 +1950,7 @@ function applyPayload(payload: MonitorPayload | undefined, force = false): void 
   const sig = JSON.stringify({repo: payload.repo, slug: payload.slug, state: payload.state, rounds: payload.rounds, tasks: payload.tasks_summary});
 
   renderChrome(payload);
+  renderConfigPill(payload.exec_config);
   if (force || sig !== lastRenderSignature || payload.state?.running) {
     lastRenderSignature = sig;
     renderChat(payload);
@@ -1960,6 +2002,245 @@ function scheduleNextPoll(): void {
   const delay = currentPayload?.state?.running ? 1000 : 3500;
   pollingTimer = window.setTimeout(() => void pollOnce(false), delay);
 }
+
+// Configuration is fetched only on demand; monitor polls carry a small summary.
+const CONFIG_EFFORTS = [['off', '关闭'], ['minimal', '极低'], ['low', '轻度'], ['medium', '中度'], ['high', '高度'], ['xhigh', '极高'], ['max', '最大']];
+let configSnapshot: ConfigSnapshot | null = null;
+let configScope: 'global' | 'repo' = 'global';
+let configRepo: string | null = null;
+let configEffort = 'low';
+let lastThinkingEffort = 'low';
+let effortLockedOff = false;
+let userPickedScope = false;
+let configBusy = false;
+let configRequest = 0;
+let configReturnFocus: HTMLElement | null = null;
+let validatedConfig: {repo: string | null; effective: ExecConfig} | null = null;
+
+function renderConfigPill(config?: ExecConfig): void {
+  const value = config || {};
+  const fullId = value.full_id || [value.provider, value.model].filter(Boolean).join('/');
+  const label = fullId ? `${fullId} · ${value.effort || 'low'}` : '选择默认配置';
+  const sources: Record<string, string> = {repo: '本仓', global: '全局', pi_settings: 'Pi默认', env: 'Env', catalog_fallback: '目录'};
+  // The fast monitor deliberately does not inspect the catalog. Keep a previously
+  // validated stale warning while the same repo/model configuration is unchanged.
+  const known = validatedConfig?.repo === currentRepo ? validatedConfig.effective : null;
+  const same = known && known.full_id === value.full_id && known.source === value.source && known.effort === value.effort;
+  const warning = value.warning || (same ? known.warning : null);
+  const stale = value.valid === false || value.stale_config || (same && known.valid === false);
+  el.configPillText.textContent = label;
+  el.configPillSource.textContent = sources[value.source || ''] || '默认';
+  el.configPillBtn.classList.toggle('warn', !!stale);
+  el.configPillBtn.title = `${label} · ${el.configPillSource.textContent}${warning ? ` · ${warning}` : ''}`;
+  el.configPillBtn.setAttribute('aria-label', `默认执行配置：${el.configPillBtn.title}，点击设置`);
+}
+
+function selectedConfigModel(): ConfigModel | undefined {
+  return configSnapshot?.models.find(model => model.provider === el.configProvider.value && model.model === el.configModel.value);
+}
+
+function setConfigBusy(busy: boolean): void {
+  configBusy = busy;
+  el.settingsModal.setAttribute('aria-busy', String(busy));
+  el.configFields.disabled = busy || !configSnapshot;
+  el.configGlobalTab.disabled = busy;
+  el.configRepoTab.disabled = busy || !configRepo;
+  el.settingsRefreshBtn.disabled = busy;
+  const hasSaved = configScope === 'repo' ? !!configSnapshot?.repo_config : !!configSnapshot?.global_config;
+  el.configResetBtn.disabled = busy || !hasSaved;
+  el.configSaveBtn.disabled = busy || !selectedConfigModel();
+}
+
+function renderConfigEfforts(): void {
+  const model = selectedConfigModel();
+  if (model?.thinking === false) {
+    if (configEffort !== 'off') lastThinkingEffort = configEffort;
+    configEffort = 'off';
+    effortLockedOff = true;
+  } else if (model) {
+    if (effortLockedOff) configEffort = lastThinkingEffort !== 'off' ? lastThinkingEffort : 'low';
+    effortLockedOff = false;
+    if (configEffort !== 'off') lastThinkingEffort = configEffort;
+  }
+  el.configEfforts.replaceChildren();
+  for (const [value, label] of CONFIG_EFFORTS) {
+    const button = document.createElement('button');
+    button.type = 'button';
+    button.className = 'config-effort';
+    button.dataset.effort = value;
+    button.setAttribute('aria-pressed', String(configEffort === value));
+    button.disabled = !model || (model.thinking === false && value !== 'off');
+    const name = document.createElement('span'); name.textContent = label;
+    const code = document.createElement('small'); code.textContent = value;
+    button.append(name, code);
+    button.addEventListener('click', () => {
+      if (button.disabled || configBusy) return;
+      configEffort = value;
+      renderConfigEfforts();
+    });
+    el.configEfforts.appendChild(button);
+  }
+  const mapped = model?.thinking_level_map?.[configEffort];
+  el.configEffortHint.textContent = model?.thinking === false ? '此模型不支持推理，深度已锁定为关闭。' :
+    mapped && mapped !== configEffort ? `此模型会将 ${configEffort} 映射为 ${mapped}。` : '推理深度仅用于后续新任务，当前任务保持原配置。';
+  el.configCapabilities.replaceChildren();
+  if (model) {
+    for (const label of [`上下文 ${model.context || '未知'}`, `最大输出 ${model.max_out || '未知'}`, model.thinking ? '支持推理' : '无推理', model.images ? '支持图片' : '仅文本']) {
+      const tag = document.createElement('span'); tag.textContent = label; el.configCapabilities.appendChild(tag);
+    }
+  }
+  el.configPreview.textContent = model ? `${model.full_id}:${configEffort}` : '请先选择可用模型';
+  el.configSaveBtn.disabled = configBusy || !model;
+}
+
+function renderConfigModels(preferred?: string): void {
+  const models = configSnapshot?.models.filter(model => model.provider === el.configProvider.value) || [];
+  el.configModel.replaceChildren();
+  for (const model of models) {
+    const option = document.createElement('option'); option.value = model.model;
+    option.textContent = model.name && model.name !== model.model ? `${model.name} (${model.model})` : model.model;
+    el.configModel.appendChild(option);
+  }
+  el.configModel.value = models.find(model => model.model === preferred)?.model || models[0]?.model || '';
+  renderConfigEfforts();
+}
+
+function renderConfigForm(): void {
+  if (!configSnapshot) return;
+  const saved = configScope === 'repo' ? configSnapshot.repo_config : configSnapshot.global_config;
+  // A global form must never inherit an unrelated repository override.
+  const inherited = configScope === 'repo' ? configSnapshot.global_config : null;
+  const piDefault = configSnapshot.pi_default?.model ? configSnapshot.pi_default : null;
+  const fallback = configSnapshot.effective.source === 'repo' ? configSnapshot.models.find(model => model.thinking) || configSnapshot.models[0] : configSnapshot.effective;
+  const chosen = saved || inherited || piDefault || fallback;
+  effortLockedOff = false;
+  configEffort = chosen?.effort || 'low';
+  if (!CONFIG_EFFORTS.some(([value]) => value === configEffort)) configEffort = 'low';
+  el.configProvider.replaceChildren();
+  for (const provider of configSnapshot.providers) {
+    const option = document.createElement('option'); option.value = provider.id;
+    option.textContent = `${provider.label} · ${provider.model_count} 个模型${provider.is_pi_default ? ' · Pi默认' : ''}`;
+    el.configProvider.appendChild(option);
+  }
+  const chosenProvider = chosen?.provider || configSnapshot.models.find(model => model.model === chosen?.model)?.provider;
+  el.configProvider.value = configSnapshot.providers.find(provider => provider.id === chosenProvider)?.id || configSnapshot.providers[0]?.id || '';
+  el.configGlobalTab.setAttribute('aria-selected', String(configScope === 'global'));
+  el.configRepoTab.setAttribute('aria-selected', String(configScope === 'repo'));
+  el.configRepoTab.textContent = configRepo ? `当前仓库 (${repoBasename(configRepo)})` : '当前仓库 (未选择)';
+  el.configRepoTab.title = configRepo || '请先选择一个仓库';
+  el.configRepoTab.classList.toggle('has-override', !!configSnapshot.repo_config);
+  el.configResetBtn.textContent = configScope === 'repo' ? '清除本仓覆盖' : '恢复跟随 Pi 默认';
+  const env = configSnapshot.env_override;
+  const envActive = env === true || (typeof env === 'object' && env !== null && Object.values(env).some(Boolean));
+  el.configEnvNotice.hidden = !envActive;
+  const envDetails = typeof env === 'object' && env !== null
+    ? [['PI_EXEC_DEFAULT_MODEL', env.model], ['PI_EXEC_DEFAULT_EFFORT', env.effort]].filter(([, value]) => !!value).map(([name, value]) => `${name}=${value}`).join('；') : '';
+  el.configEnvNotice.textContent = `环境变量正在覆盖默认配置${envDetails ? `：${envDetails}` : ''}。保存后配置会保留，移除环境变量后生效。`;
+  const selectedMissing = saved?.model && !configSnapshot.models.some(model => model.provider === saved.provider && model.model === saved.model);
+  const warning = selectedMissing ? '已保存的账号或模型已不可用，请重新选择并保存，或清除该覆盖。' : configSnapshot.effective.warning;
+  el.configWarning.hidden = !warning && configSnapshot.effective.valid !== false;
+  el.configWarning.textContent = warning || (configSnapshot.effective.valid === false ? '当前默认配置不可用，请重新选择账号与模型。' : '');
+  const inheritance = configScope === 'repo' && !saved && !warning && configSnapshot.effective.valid !== false
+    ? `当前仓库尚未设置独立覆盖，将继承${configSnapshot.global_config ? '全局' : 'Pi'}默认配置。` : '';
+  el.configStatus.textContent = configSnapshot.models.length ? configSnapshot.catalog_note || inheritance : '暂无可用模型。请先在 Pi 中配置账号与模型，再点击刷新模型。';
+  renderConfigModels(chosen?.model || undefined);
+  setConfigBusy(false);
+}
+
+function closeConfigModal(): void {
+  ++configRequest;
+  el.settingsModal.close();
+  configReturnFocus?.focus();
+}
+
+async function loadConfig(refreshModels = false): Promise<void> {
+  const request = ++configRequest;
+  const repo = configRepo;
+  setConfigBusy(true);
+  el.configStatus.textContent = refreshModels ? '正在刷新 Pi 模型…' : '正在读取配置…';
+  try {
+    const result = await app.callServerTool({name: 'get_pi_config', arguments: {repo: repo || undefined, ...(refreshModels ? {refresh_models: true} : {})}});
+    if (request !== configRequest || !el.settingsModal.open) return;
+    const snapshot = result?.structuredContent as ConfigSnapshot | undefined;
+    if (result?.isError || !snapshot || snapshot.ok === false || !Array.isArray(snapshot.models) || !Array.isArray(snapshot.providers)) throw new Error(snapshot?.error || '无法读取配置，请重试。');
+    if (!configSnapshot && !userPickedScope && repo && snapshot.repo_config) configScope = 'repo';
+    configSnapshot = snapshot;
+    validatedConfig = {repo, effective: snapshot.effective};
+    if (repo === currentRepo) renderConfigPill(snapshot.effective);
+    renderConfigForm();
+  } catch (error) {
+    if (request !== configRequest || !el.settingsModal.open) return;
+    el.configStatus.textContent = error instanceof Error ? error.message : '无法读取配置，请重试。';
+  } finally {
+    if (request === configRequest) setConfigBusy(false);
+  }
+}
+
+function openConfigModal(): void {
+  configReturnFocus = document.activeElement as HTMLElement | null;
+  configRepo = currentRepo;
+  configScope = configRepo && (currentPayload?.exec_config?.has_repo_override || currentPayload?.exec_config?.source === 'repo') ? 'repo' : 'global';
+  userPickedScope = false;
+  lastThinkingEffort = 'low';
+  effortLockedOff = false;
+  configSnapshot = null;
+  el.configProvider.replaceChildren(); el.configModel.replaceChildren();
+  el.configEfforts.replaceChildren(); el.configCapabilities.replaceChildren();
+  el.configPreview.textContent = '正在读取配置…';
+  el.configWarning.hidden = true; el.configEnvNotice.hidden = true;
+  el.configGlobalTab.setAttribute('aria-selected', String(configScope === 'global')); el.configRepoTab.setAttribute('aria-selected', String(configScope === 'repo'));
+  el.configRepoTab.textContent = configRepo ? `当前仓库 (${repoBasename(configRepo)})` : '当前仓库 (未选择)';
+  if (!el.settingsModal.open) el.settingsModal.showModal();
+  void loadConfig();
+}
+
+async function saveConfig(action: 'set' | 'reset'): Promise<void> {
+  if (configBusy || !configSnapshot || (configScope === 'repo' && !configRepo)) return;
+  if (action === 'reset' && !(configScope === 'repo' ? configSnapshot.repo_config : configSnapshot.global_config)) return;
+  const model = selectedConfigModel();
+  if (action === 'set' && !model) return;
+  const request = ++configRequest;
+  const repo = configRepo;
+  setConfigBusy(true);
+  el.configStatus.textContent = action === 'reset' ? '正在重置配置…' : '正在保存配置…';
+  try {
+    const result = await app.callServerTool({name: 'save_pi_config', arguments: {
+      scope: configScope, action, repo: repo || undefined,
+      ...(action === 'set' && model ? {provider: model.provider, model: model.model, effort: configEffort} : {}),
+    }});
+    const snapshot = result?.structuredContent as ConfigSnapshot | undefined;
+    if (request !== configRequest || !el.settingsModal.open) return;
+    if (result?.isError || !snapshot || snapshot.ok === false || !Array.isArray(snapshot.models)) throw new Error(snapshot?.error || '配置未保存，请重试。');
+    configSnapshot = snapshot;
+    validatedConfig = {repo, effective: snapshot.effective};
+    if (repo === currentRepo) {
+      renderConfigPill(snapshot.effective);
+      if (currentPayload) currentPayload.exec_config = snapshot.effective;
+    }
+    renderConfigForm();
+    closeConfigModal();
+    showToast(action === 'reset' ? '已重置默认配置' : '已保存默认执行配置');
+  } catch (error) {
+    if (request !== configRequest || !el.settingsModal.open) return;
+    el.configStatus.textContent = error instanceof Error ? error.message : '配置未保存，请重试。';
+  } finally {
+    if (request === configRequest) setConfigBusy(false);
+  }
+}
+
+el.settingsBtn.addEventListener('click', openConfigModal);
+el.configPillBtn.addEventListener('click', openConfigModal);
+el.settingsCloseBtn.addEventListener('click', closeConfigModal);
+el.configCancelBtn.addEventListener('click', closeConfigModal);
+el.settingsModal.addEventListener('cancel', (event) => {event.preventDefault(); closeConfigModal();});
+el.settingsModal.addEventListener('click', (event) => {if (event.target === el.settingsModal) closeConfigModal();});
+el.settingsRefreshBtn.addEventListener('click', () => void loadConfig(true));
+el.configGlobalTab.addEventListener('click', () => {if (!configBusy) {userPickedScope = true; configScope = 'global'; renderConfigForm();}});
+el.configRepoTab.addEventListener('click', () => {if (!configBusy && configRepo) {userPickedScope = true; configScope = 'repo'; renderConfigForm();}});
+el.configProvider.addEventListener('change', () => {renderConfigModels();});
+el.configModel.addEventListener('change', renderConfigEfforts);
+el.configResetBtn.addEventListener('click', () => void saveConfig('reset'));
+el.configSaveBtn.addEventListener('click', () => void saveConfig('set'));
 
 // UI events
 document.querySelectorAll<HTMLButtonElement>('.seg-btn').forEach((btn) => {

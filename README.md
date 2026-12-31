@@ -98,12 +98,33 @@ cd agy-pi-flow
 
 ### 自定义默认模型与思考强度（可选）
 
-`pi_exec.py` 默认按以下顺序自动决定默认模型，无需修改源码即可适配任意用户的 Pi 配置：
-1. 环境变量 `PI_EXEC_DEFAULT_MODEL`（思考强度由 `PI_EXEC_DEFAULT_EFFORT` 控制，默认 `low`）
-2. 本机 `~/.pi/agent/settings.json` 中的 `defaultModel`
-3. `pi --list-models` 返回的第一个可用模型（优先选择支持 thinking 的模型）
+点击看板顶栏设置按钮或底栏默认配置胶囊，可选择 **账号（Pi Provider）→ 模型 → 推理深度**，保存为全局默认或当前仓库独立覆盖。弹窗支持刷新模型、查看能力标签和重置配置；不支持 thinking 的模型自动锁定 `off`。胶囊展示当前配置及来源，已发现的失效配置会显示警告。
 
-例如在 `~/.zshrc` 中固定你偏好的默认模型：
+执行时按以下优先级确定模型：
+
+1. 单次 `/pi-exec` 显式模型参数（仅影响本次执行）
+2. 环境变量 `PI_EXEC_DEFAULT_MODEL`
+3. 当前仓库的插件配置覆盖
+4. 插件全局默认
+5. Pi `~/.pi/agent/settings.json` 中的 `defaultProvider` / `defaultModel`
+6. 可用目录中首个支持 thinking 的模型，否则目录首项
+
+思考强度按「显式参数 → `PI_EXEC_DEFAULT_EFFORT` → 生效配置层的 effort → `low`」选择；无推理能力的模型默认使用 `off`。保存的账号/模型已失效时，执行返回退出码 `2` 和 `stale_config: true`，请在设置或 CLI 更新，系统不会悄悄换模型。
+
+```bash
+pi-exec config show --repo "$PWD" --json
+pi-exec config set --provider anthropic --model claude-sonnet-4 --effort low
+pi-exec config set --repo "$PWD" --model anthropic/claude-sonnet-4:medium
+pi-exec config set --repo "$PWD" --effort 高度
+pi-exec config reset --repo "$PWD"  # 清除本仓覆盖
+pi-exec config reset                # 恢复全局跟随 Pi 默认
+pi-exec config reset --all          # 清除全部插件默认与仓库覆盖
+```
+
+配置仅写入 `${XDG_CONFIG_HOME:-~/.config}/agy-pi-flow/config.json`，可用 `AGY_PI_FLOW_CONFIG` 指定独立路径。Pi 原生 `models.json`、`auth.json`、`settings.json` 保持只读，凭据不会返回给界面；`auth.json` 仅检查文件元数据用于缓存失效。模型发现使用短时缓存，三个 Pi 文件任一变动都会使缓存失效，也可使用 `config show/set --refresh-models` 强制刷新。看板轮询只读取快速摘要，不启动模型发现子进程；打开设置才校验模型有效性。
+
+如需环境变量覆盖，可设置：
+
 ```bash
 export PI_EXEC_DEFAULT_MODEL="anthropic/claude-sonnet-4"
 export PI_EXEC_DEFAULT_EFFORT="low"
